@@ -418,3 +418,119 @@ fn a_family_by_the_plural_of_a_surname_of_two_words() {
     assert_eq!(found(&cast, "o'dells"), [("bran", Surname, "Bran O'Dell", 7)]);
     assert_eq!(found(&cast, "O'Dellses"), []);
 }
+
+#[test]
+fn a_name_stops_at_a_mark_between_its_words() {
+    let e = english();
+    let every_ned = [("ned", Given, "Ned Marsh", 3), ("neddy", Given, "Ned Hale", 3)];
+    for text in [
+        "Ned. Marsh is waiting",
+        "Ned, Marsh",
+        "Ned; Marsh",
+        "Ned: Marsh",
+        "Ned! Marsh",
+        "Ned? Marsh",
+        "Ned,\u{201d} Marsh",
+        "Ned\u{2019} Marsh",
+        "Ned' Marsh",
+        "Ned\u{2014}Marsh",
+        "Ned\u{2026} Marsh",
+        "Ned) Marsh",
+        "Ned (Marsh",
+        "Ned.\nMarsh",
+    ] {
+        assert_eq!(found(&e, text), every_ned, "{text:?}");
+    }
+    assert_eq!(found(&e, "Ned Marsh. Then"), [("ned", Whole, "Ned Marsh", 9)]);
+}
+
+#[test]
+fn white_space_of_any_kind_and_characters_that_print_nothing_are_no_mark() {
+    let e = english();
+    assert_eq!(found(&e, "Ned\nMarsh"), [("ned", Whole, "Ned Marsh", 9)]);
+    assert_eq!(found(&e, "Ned\u{a0}Marsh"), [("ned", Whole, "Ned Marsh", 10)]);
+    for c in [
+        '\u{ad}',
+        '\u{34f}',
+        '\u{61c}',
+        '\u{17b4}',
+        '\u{180b}',
+        '\u{200b}',
+        '\u{200c}',
+        '\u{200d}',
+        '\u{200e}',
+        '\u{202a}',
+        '\u{2060}',
+        '\u{2066}',
+        '\u{fe0f}',
+        '\u{feff}',
+        '\u{fff0}',
+        '\u{1bca0}',
+        '\u{1d173}',
+        '\u{e0001}',
+        '\u{e0100}',
+    ] {
+        // A letter would join "Ned" as one word and test nothing about the gap.
+        assert!(!c.is_alphanumeric(), "{c:?}");
+        let text = format!("Ned{c} Marsh");
+        assert_eq!(found(&e, &text), [("ned", Whole, "Ned Marsh", 3 + c.len_utf8() + 1 + 5)], "{c:?}");
+    }
+    assert_eq!(found(&e, "Mr.\u{a0}Marsh"), [("ned", Whole, "Mr. Marsh", 10)]);
+}
+
+#[test]
+fn a_title_keeps_its_full_stop_and_may_go_without_it() {
+    let e = english();
+    assert_eq!(found(&e, "Mr Marsh rowed out."), [("ned", Whole, "Mr. Marsh", 8)]);
+    assert_eq!(found(&e, "Mr, Marsh"), []);
+    let without =
+        cast_of(vec![(1, introduced("ned", titled("Mr", Some(Sex::Male), name("Mr Marsh", None, Some("Marsh")))))]);
+    assert_eq!(found(&without, "Mr Marsh"), [("ned", Whole, "Mr Marsh", 8)]);
+    assert_eq!(found(&without, "Mr. Marsh"), []);
+}
+
+#[test]
+fn a_text_may_hold_some_of_the_marks_the_name_holds_in_their_order() {
+    let doc = cast_of(vec![(1, introduced("doc", name("Dr. \u{201c}Doc\u{201d} Holt", None, Some("Holt"))))]);
+    assert_eq!(found(&doc, "Dr \u{201c}Doc\u{201d} Holt"), [("doc", Whole, "Dr. \u{201c}Doc\u{201d} Holt", 17)]);
+    assert_eq!(found(&doc, "Dr. Doc Holt"), [("doc", Whole, "Dr. \u{201c}Doc\u{201d} Holt", 12)]);
+    assert_eq!(found(&doc, "Dr, \u{201c}Doc\u{201d} Holt"), []);
+    assert_eq!(found(&doc, "Dr\u{201c}. Doc Holt"), []);
+}
+
+#[test]
+fn initials_keep_their_full_stops() {
+    let cast = cast_of(vec![(1, introduced("reed", name("J. R. Reed", None, Some("Reed"))))]);
+    assert_eq!(found(&cast, "J. R. Reed came"), [("reed", Whole, "J. R. Reed", 10)]);
+    assert_eq!(found(&cast, "J.R. Reed came"), [("reed", Whole, "J. R. Reed", 9)]);
+    assert_eq!(found(&cast, "J R Reed came"), [("reed", Whole, "J. R. Reed", 8)]);
+    assert_eq!(found(&cast, "J, R. Reed"), []);
+}
+
+#[test]
+fn a_hyphen_or_a_quotation_mark_the_name_holds_matches_in_any_of_its_forms() {
+    let mary = cast_of(vec![(1, introduced("mary", name("Mary-Jane Holt", Some("Mary-Jane"), Some("Holt"))))]);
+    assert_eq!(found(&mary, "Mary\u{2010}Jane came"), [("mary", Given, "Mary-Jane Holt", 11)]);
+    assert_eq!(found(&mary, "Mary\u{2011}Jane came"), [("mary", Given, "Mary-Jane Holt", 11)]);
+    assert_eq!(found(&mary, "Mary Jane came"), [("mary", Given, "Mary-Jane Holt", 9)]);
+    assert_eq!(found(&mary, "Mary\u{2014}Jane came"), []);
+    let hook = cast_of(vec![(1, introduced("hook", name("Ned \u{201c}Hook\u{201d} Hale", Some("Ned"), Some("Hale"))))]);
+    assert_eq!(found(&hook, "Ned \"Hook\" Hale"), [("hook", Whole, "Ned \u{201c}Hook\u{201d} Hale", 15)]);
+    let single =
+        cast_of(vec![(1, introduced("hook", name("Ned \u{2018}Hook\u{2019} Hale", Some("Ned"), Some("Hale"))))]);
+    assert_eq!(found(&single, "Ned 'Hook' Hale"), [("hook", Whole, "Ned \u{2018}Hook\u{2019} Hale", 15)]);
+}
+
+#[test]
+fn a_surname_of_two_words_stops_at_a_mark_between_them() {
+    let cast = cast_of(vec![(1, introduced("fay", name("Morgan Le Fay", Some("Morgan"), Some("Le Fay"))))]);
+    assert_eq!(found(&cast, "Le Fay sang"), [("fay", Surname, "Morgan Le Fay", 6)]);
+    assert_eq!(found(&cast, "Le. Fay sang"), []);
+}
+
+#[test]
+fn a_korean_name_stops_at_a_mark_between_its_words() {
+    let k = korean();
+    assert_eq!(found(&k, "네드. 모건이 왔다"), [("ned", Given, "네드 모건", 6)]);
+    assert_eq!(found(&k, "에이다, 모건"), [("ada", Given, "에이다 모건", 9)]);
+}
