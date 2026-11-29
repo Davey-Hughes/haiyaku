@@ -86,19 +86,27 @@ Cargo.lock resolves haiyaku 0.2.0 from it.
 haiyaku 0.2.1 makes the look-up stop at a mark that a name does not hold
 between its words, as O25 asked
 ([the design](superpowers/specs/2026-11-28-haiyaku-stop-at-marks-design.md)).
-Its version is on main; its tag publishes it (Next).
+It is on crates.io, and taiyaku took it in taiyaku PR #328 on 2026-11-29.
+
+On main since 0.2.1, the look-up also reads one hyphen with no white space on
+either side where a name holds white space alone, the words beside it in the
+name's case or in capitals, and counts the middle dot's four forms as one
+mark, which closes O34
+([the design](superpowers/specs/2026-11-29-haiyaku-hyphen-and-dot-design.md)).
+0.2.2 publishes it (Next).
 
 taiyaku's character cards, merged in taiyaku PR #308 on 2026-11-27, build on
-haiyaku 0.2.0 from crates.io (the name look-up design, "What taiyaku will do
-with this"): a tap on a name in taiyaku's book reader looks the name up in a
-cast folded from haiyaku's tables in taiyaku's library database, and shows
-that character's card. Its prototype, on 2026-11-24, served the English and
-Korean Sorcerer's Stone, Chamber of Secrets and Goblet of Fire, filled by
-0.2.0's CLI at the linking acceptance run's chapter ranges, every call
-answered from the reply cache. The prototype, the PR's design and its review
-raised O26 to O32 and part of O25 for haiyaku; O25 and O31 are closed. They
-also raised O33, a match for each mention of a character in a text, which
-taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
+haiyaku from crates.io, 0.2.0 at first and 0.2.1 since taiyaku PR #328 (the
+name look-up design, "What taiyaku will do with this"): a tap on a name in
+taiyaku's book reader looks the name up in a cast folded from haiyaku's tables
+in taiyaku's library database, and shows that character's card. Its prototype,
+on 2026-11-24, served the English and Korean Sorcerer's Stone, Chamber of
+Secrets and Goblet of Fire, filled by 0.2.0's CLI at the linking acceptance
+run's chapter ranges, every call answered from the reply cache. The prototype,
+the PR's design and its review raised O26 to O32 and part of O25 for haiyaku;
+O25 and O31 are closed. They also raised O33, a match for each mention of a
+character in a text, which taiyaku's O543 (taiyaku PR #308) says needs haiyaku
+API work first.
 
 ## Decided
 
@@ -146,6 +154,13 @@ taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
 - A look-up reads a name across white space and some of the name's own
   marks, in the name's order, and stops at any other mark
   ([the stop at marks design](superpowers/specs/2026-11-28-haiyaku-stop-at-marks-design.md)).
+- Where a name holds white space alone between two words, a look-up also reads
+  one hyphen there with no white space on either side, when the words beside
+  it are written in the name's case or in capitals ("snow-white" names no Snow
+  White). The middle dot's forms U+00B7, U+30FB, U+FF65 and U+2022 are one
+  mark, and a middle dot never stands for a space the name holds. The en dash,
+  ´ and ＇ are no forms of the hyphen or the apostrophe
+  ([the hyphen and dot design](superpowers/specs/2026-11-29-haiyaku-hyphen-and-dot-design.md)).
 - Earlier books of the series show on the card when the reader's setting says
   so.
 - One character map per edition's series for now, with joining editions kept
@@ -164,10 +179,11 @@ taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
 
 ## Next
 
-1. Tag v0.2.1 on main, the first release from CI, as
-   [releasing.md](releasing.md) says. Then taiyaku takes it in its own
-   lane: the bump, its known-wrong test turned into one of the right
-   answer, and the comma case added.
+1. The 0.2.2 release: a PR that raises the version, then the owner's tag,
+   as [releasing.md](releasing.md) says. Then taiyaku takes it in its own
+   lane, and its stutter test's two marks
+   (`a_stutter_is_looked_for_in_the_tapped_word_alone_and_after_its_start`)
+   go back to the whole name.
 
 ## Open
 
@@ -293,9 +309,10 @@ taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
   decides.
 - O25: Closed: the look-up reads a name of two words or more across white
   space and some of the marks the name holds between those words, in their
-  order, and stops at any other mark ([the design](superpowers/specs/2026-11-28-haiyaku-stop-at-marks-design.md)).
-  taiyaku's known-wrong test changes in taiyaku's own lane once it takes
-  the release.
+  order, and stops at any other mark
+  ([the design](superpowers/specs/2026-11-28-haiyaku-stop-at-marks-design.md)).
+  taiyaku took the release in taiyaku PR #328, where its known-wrong test
+  became `a_name_is_not_read_across_a_mark_it_does_not_hold`.
 - O26: Words that are no name, kept as a character's names. On taiyaku's
   character cards at its prototype (2026-11-24), English cards listed such
   words among a character's other names: "boy", and a room's sign written
@@ -386,25 +403,36 @@ taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
   then taiyaku's reader asks for it (taiyaku's O543, taiyaku PR #308). Not
   decided: the API's shape, and how a mention that fits several characters,
   such as a surname a family shares, is told apart.
-- O34: The look-up's list of the forms counted as one mark is closed. The
-  middle dots U+00B7, U+30FB and U+FF65 are not one mark, and U+00B4 or
-  U+FF07 written as an apostrophe, and an en dash written as a hyphen, are
-  not folded with the forms in the cast. So a name whose words the text
-  parts with one of those, where the cast writes another form, stops
-  matching. A name also stops matching where the book writes a mark between
-  its words and the cast writes only white space there: the book's
-  "Mary-Jane" against a cast "Mary Jane Holt", or the book's "ハリー・ポッター"
-  against a cast "ハリー ポッター". Extraction's check ignores punctuation, and
-  nothing makes the cast's marks the book's. Not decided: whether to widen
-  the list, to be settled when a book needs it, and whether marks that never
-  end a sentence, such as a hyphen or a middle dot, should pass any gap; the
-  apostrophe cannot, as it is also the closing single quotation mark.
+- O34: Closed: where a name holds white space alone between two words, the
+  look-up also reads one hyphen with no white space on either side, so the
+  book's "Mary-Jane Holt" names a cast's Mary Jane Holt, while a dash ("--" or
+  " - ") still ends the match. The words beside that hyphen must be in the
+  name's case or in capitals, as a match of two words or more is otherwise in
+  any case and "snow-white" would name a cast's Snow White. The rule is
+  strict: a hyphen before a lower-case word the name capitalises ("Min-ho"
+  against "Min Ho") still parts the name, as in 0.2.1. The middle dot's forms
+  U+00B7, U+30FB, U+FF65 and U+2022 are one mark. A middle dot does not stand
+  for a space the name holds: Korean writes one between list items, and the
+  library scan found no book that writes a dotted name with a space too
+  ([notes.md](notes.md) says which words it compared); reopen this when one
+  does. The en dash, ´ and ＇ stay apart from the hyphen and the apostrophe
+  ([the design](superpowers/specs/2026-11-29-haiyaku-hyphen-and-dot-design.md)).
+  taiyaku's stutter test changes in taiyaku's own lane once it takes 0.2.2.
 - O35: The word rule (`words.rs`, which extraction, linking and the look-up
   share) parts a word at every character that is not a letter or a digit,
   those that print nothing or combine with the letter before among them: a
   soft hyphen a hyphenator wrote inside `Mar\u{AD}sh`, a variation selector
   after a kanji, a combining accent in NFD text. So such a word matches no
-  name. The modifier letter apostrophe U+02BC goes the other way: it is a
-  letter to the word rule, so "OʼDell" is one word and matches no cast
-  "O'Dell". Not decided: whether the word rule should pass over the
-  characters that print nothing or combine.
+  name. Two words parted by nothing but such a character, as
+  `snow\u{AD}white`, which a reader sees as one word, read as a name's two
+  words whatever their case, since the look-up counts an invisible gap as
+  white space: that text names a cast's Snow White. The modifier letter
+  apostrophe U+02BC goes the other way: it is a letter to the word rule, so
+  "OʼDell" is one word and matches no cast "O'Dell". Not decided: whether the
+  word rule should pass over the characters that print nothing or combine.
+- O36: Some white space beside a mark the name holds still passes, as the
+  look-up lets the text between two words hold white space and some of the
+  name's marks: "Mary - Jane" names a cast's Mary-Jane though a book would
+  mean a dash there, and since U+2022 counts as a middle dot, a spaced list
+  bullet "林 • 小雨" names a cast's 林·小雨. Not decided: whether white space beside
+  a held hyphen or dot should part the name.

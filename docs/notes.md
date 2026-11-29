@@ -3,6 +3,84 @@
 Findings and measurements that are not worth a design doc but should not be
 worked out again. Newest section first.
 
+## Library scan for O34, 2026-11-29: 627 EPUBs
+
+O34 asked whether a mark that never ends a sentence may stand for a space a
+name holds, and which typographic forms count as one mark. To answer from
+the books rather than guess, a script read the text of every EPUB in the
+owner's library, 627 books, and counted how each writes the gap between two
+words: capitalised Latin, Hangul, katakana or, in the Chinese books, Han. A
+second pass the same day added what the first left out: U+2022 between
+katakana, Hangul or Latin words, each dotted Han pair against the same pair
+with white space, and ´ and ＇ counted apart. Both only read the books and
+ran no model; their outputs, the counts and the word pairs found, stay
+local. A book counts toward a figure when it shows the signal once. The
+answer is [the hyphen and dot design](superpowers/specs/2026-11-29-haiyaku-hyphen-and-dot-design.md).
+
+- **Languages.** 612 books are tagged English (`en` and seven variants of
+  the tag), 7 Korean, 7 Simplified Chinese and 1 undetermined. The Korean
+  and the Chinese books are each language's seven Harry Potter books. No
+  book is in Japanese.
+- **A hyphen beside a space: 136 of 627.** 577 books join two capitalised
+  words with one hyphen, and 136 of them also write the same two words
+  with a space: 448 distinct pairs. The pair is nearly always the same
+  person, place or thing both ways: Monte Cristo 1150 times and
+  Monte-Cristo 3; Andre-Louis 631 and Andre Louis 3; Louis-Philippe 95 and
+  Louis Philippe 3, in two books; Scott Moncrieff 48 and Scott-Moncrieff 2,
+  in two books; Fitz-Jarndyce 6 and Fitz Jarndyce 12; New York 984 and
+  New-York 29, in ten books. The one counter-case found names different
+  people: Jean-Paul (Marat, Sartre) beside Jean Paul (the writer). 0.2.1
+  already matched a cast's hyphenated name against the spaced form, as
+  fewer marks than a name holds pass; only a cast's space against the
+  book's hyphen missed.
+- **"--" and " - " as dashes.** "--" stands between two letters in 21 of
+  627 books, and " - " in 76; between two capitalised words, "--" in 3 and
+  " - " in 35. None of those is a name the book also writes with a space:
+  the one pair a book writes both ways is a sentence's first word beside a
+  surname. So the hyphen rule takes one hyphen with no white space on
+  either side, and a dash still ends a match.
+- **A middle dot beside a space: 0 of 627.** For every pair of words
+  joined by a dot form, U+00B7, U+30FB, U+FF65 or U+2022, the scan counted
+  the same pair joined by white space: katakana, Hangul and capitalised
+  Latin words in all 627 books, and Han words in the seven Chinese ones.
+  Katakana words are joined by U+30FB in 2 books (3 times), Hangul words by
+  U+00B7 in 1 (below), and capitalised Latin words only by U+2022, in 1
+  book (4 times, between two-letter symbols, no name). A Han pair, taken
+  as the two or three characters on each side of the dot, is never written
+  with white space, in the same book or across the seven. Taken as one
+  character on each side, 3 pairs are in the same book and 4 across the
+  seven, and none of them is the dotted name: the spaced characters belong
+  to other words. No book writes a dotted name with a space too.
+- **Korean list dots: 1 of 627.** Book 5 of the Korean Harry Potter writes
+  U+00B7 between two Hangul words twice, and both times it parts two items
+  of a list, not a name's words. So a middle dot does not stand for a space
+  the name holds.
+- **The Chinese Harry Potter's dots.** Between two Han characters, where it
+  parts the words of a transliterated name, books 1, 5 and 6 write U+00B7
+  (207, 667 and 438 times), books 2, 3 and 4 write U+2022 BULLET (350, 221
+  and 698), and book 7 writes U+2022 560 times and U+00B7 twice. A cast
+  spelled with one form missed the names of the books written with the
+  other, so U+2022 joins the middle dot's forms.
+- **An en dash between capitalised words: 68 of 627.** 279 distinct pairs,
+  nearly always two different things, as in Boswell–Malone (two editors)
+  and June–July (two months). 14 pairs in 11 books are also written with a
+  hyphen, and 12 of those are two things too; the other two are compound
+  words. So the en dash is no form of the hyphen.
+- **´ and ＇: 11 and 0 of 627.** Counted apart in the second pass, ´
+  (U+00B4) stands between two letters 135 times in 11 books, and ＇
+  (U+FF07) in none. ´ is in 5 books the apostrophe of contractions and
+  possessives, and in the other 6 an accent split off its letter or text
+  decoded wrongly. Of the 114 words with ´ the first pass kept, none holds
+  it as a name's own apostrophe. No book writes U+02BC between two letters
+  either. So ´ and ＇ are not folded with the apostrophe.
+- **The Harry Potter casts.** The linking acceptance run's casts, of three
+  books a language, hold 336 names in English, 181 of two words or more,
+  and 341 in Korean, 180 of two words or more. Across each language's
+  seven books those names' words are written with a space between them
+  7707 times in English and 9838 in Korean, once with a hyphen in English,
+  3 times run together with no space in Korean, and never with a middle
+  dot.
+
 ## Linking acceptance, 2026-11-23: Sorcerer's Stone, Chamber of Secrets and Goblet of Fire in English and Korean
 
 The build of

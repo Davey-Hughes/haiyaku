@@ -64,25 +64,32 @@ pub struct Mention<'a> {
 /// does not match "Ronald", 에이다 matches 에이다는 and 에이다에게는, and 단 does not match 단지. A name of one
 /// word that has case, and that does not run on, must also be written in the case it is, or in capitals: "bill"
 /// does not name Bill, "BILL" does. A match of two words or more, a surname of two words among them, is in any
-/// case.
+/// case, but for the two words beside a hyphen that stands for a space, below.
 ///
 /// Between two words of a match the text may hold white space and some of the marks the name holds between those words,
-/// in the name's order: none of them, all, or some with the rest left out. Any other character there, a full stop, a
-/// comma, a closing quotation mark or a dash, ends the match before the next word, as do the name's own marks out of
-/// their order, and the longest match that ends earlier is the answer. A sentence's end must not join two names, while
-/// "Mr. Marsh" and "O'Dell" carry their own marks, and fewer marks than the name holds are never a sentence's end: so
-/// "Ned. Marsh" names every Ned, "Mr Marsh" names Mr. Marsh, and a full stop passes only where the name holds one. The
-/// straight and curly single quotes, the curly apostrophe among them, are one mark, as are the straight and curly
-/// double quotes, and the hyphen with its forms U+2010 and U+2011. Between two words, Unicode's default-ignorable
-/// characters count as white space, since a reader cannot see them part a name: the soft hyphen, the zero-width
-/// characters, the bidi controls and the variation selectors among them. A line break is white space too, and whether a
-/// name may run across a paragraph is for the caller to say by the text it hands over.
+/// in the name's order: none of them, all, or some with the rest left out. Where the name holds white space alone, the
+/// text may hold one hyphen instead, with no white space on either side, as a book writes a name's two words with a
+/// hyphen as well as with a space and means the same name. The words beside such a hyphen must each be written in the
+/// case the name writes it, or in capitals, since a hyphen joins common words too: "Ned-Marsh" names Ned Marsh, and
+/// "Mary-Jane Holt" names Mary Jane Holt, while "Ned - Marsh" and "Ned--Marsh", a dash, do not name Ned Marsh, nor does
+/// "snow-white" name Snow White. Any other character there, a full stop, a comma, a closing quotation mark or a dash,
+/// ends the match before the next word, as do the name's own marks out of their order, and the longest match that ends
+/// earlier is the answer. A sentence's end must not join two names, while "Mr. Marsh" and "O'Dell" carry their own
+/// marks, and fewer marks than the name holds are never a sentence's end: so "Ned. Marsh" names every Ned, "Mr Marsh"
+/// names Mr. Marsh, and a full stop passes only where the name holds one. The straight and curly single quotes, the
+/// curly apostrophe among them, are one mark, as are the straight and curly double quotes, the hyphen with its forms
+/// U+2010 and U+2011, and the middle dot with its forms U+00B7, U+30FB, U+FF65 and U+2022: a name written ミナ・ソラ matches
+/// ミナ·ソラ and ミナ•ソラ. A middle dot never stands for a space the name holds, as a Korean list writes one between two names
+/// (에이다·네드). Between two words, Unicode's default-ignorable characters are passed over as if they were not there, since
+/// a reader cannot see them part a name: the soft hyphen, the zero-width characters, the bidi controls and the
+/// variation selectors among them. A line break is white space, and whether a name may run across a paragraph is for
+/// the caller to say by the text it hands over.
 ///
-/// A surname whose last word has case also names its family with "s" on that word, or "es" when the word ends in
-/// s, x, z, ch or sh: "Marshes" names every Marsh, "Holms" every Holm and "O'Dells" every O'Dell, but "Holmes"
-/// names no Holm. The ending is held to the surname's rule for case: as written or in capitals for a surname of
-/// one word, any case for one of two words or more. It is inside the match and is not a word of its own. In
-/// Korean the particle 네 does the same (모건네).
+/// A surname whose last word has case also names its family with "s" on that word, or "es" when the word ends in s, x,
+/// z, ch or sh: "Marshes" names every Marsh, "Holms" every Holm and "O'Dells" every O'Dell, but "Holmes" names no Holm.
+/// The ending is held to the surname's rule for case: as written or in capitals for a surname of one word, any case for
+/// one of two words or more but for the two words beside a hyphen that stands for a space, which keep the name's case.
+/// It is inside the match and is not a word of its own. In Korean the particle 네 does the same (모건네).
 ///
 /// Of two matches, the longer is the one of more words, or of as many words the one that covers more of the text (a
 /// greater [`Mention::len`]), or of as many bytes too the one without a family's plural: "Fields" names Ann Fields
@@ -101,7 +108,13 @@ pub fn characters_named<'a>(cast: &'a Cast, text: &str) -> Vec<Mention<'a>> {
         .map(|(start, written)| {
             let between = previous_end.map_or("", |end| &text[end..start]);
             previous_end = Some(start + written.len());
-            Word { start, marks: marks(between), written, reduced: reduce(written) }
+            Word {
+                start,
+                marks: marks(between),
+                hyphen_alone: hyphen_alone(between),
+                written,
+                reduced: reduce(written),
+            }
         })
         .collect();
 
@@ -117,13 +130,15 @@ pub fn characters_named<'a>(cast: &'a Cast, text: &str) -> Vec<Mention<'a>> {
     mentions
 }
 
-/// A word of the text: the byte offset it starts at, the marks between it and the word before, the word as written,
-/// and reduced.
+/// A word of the text: the byte offset it starts at, the marks between it and the word before, whether what lies
+/// between the two is a hyphen alone, the word as written, and reduced.
 #[derive(Debug)]
 struct Word<'t> {
     start: usize,
     /// As [`marks`] gives them; empty for the first word, as what comes before it is passed over.
     marks: String,
+    /// As [`hyphen_alone`] tells; false for the first word.
+    hyphen_alone: bool,
     written: &'t str,
     reduced: String,
 }
@@ -249,8 +264,21 @@ impl Candidate<'_> {
         }
         // Fewer of the name's marks than it holds are never a sentence's end, so "Mr Marsh" names Mr. Marsh; a mark
         // the name does not hold there, or its marks out of their order, part the words, so a full stop passes only
-        // where the name holds one.
-        if matched.iter().skip(1).zip(&self.marks).any(|(word, marks)| !some_of(&word.marks, marks)) {
+        // where the name holds one. Where the name holds white space alone, a hyphen alone stands for it, as a book
+        // writes "Mary-Jane" for Mary Jane, and with white space beside it, or doubled, it is a dash there, which
+        // parts a sentence. The words beside that hyphen keep the name's case, as a hyphen joins common words too
+        // ("snow-white" is no Snow White). Where the name holds marks it is held to them, white space beside them
+        // allowed, so "Mary - Jane" names Mary-Jane (O36). A middle dot, in any of the forms [`marks`] makes one,
+        // never stands for a space, as a Korean list writes one between two names.
+        let passes = |(gap, marks): (usize, &String)| {
+            let (before, after) = (&matched[gap], &matched[gap + 1]);
+            some_of(&after.marks, marks)
+                || (marks.is_empty()
+                    && after.hyphen_alone
+                    && self.keeps_case(before, gap)
+                    && self.keeps_case(after, gap + 1))
+        };
+        if !self.marks.iter().enumerate().all(passes) {
             return None;
         }
         let (covered, plural) = self.ends_in(last)?;
@@ -260,7 +288,7 @@ impl Candidate<'_> {
     /// How many bytes of `word`, the text's word in the place of the candidate's last, the match covers, and
     /// whether they end in a family's plural; `None` when the candidate does not end there. Every rule for the last
     /// word is here or in [`Self::endings`]: run-on, the particles after a Hangul syllable, case, and a family's
-    /// plural.
+    /// plural; the case a hyphen before it asks of it is [`Self::keeps_case`]'s.
     fn ends_in(&self, word: &Word) -> Option<(usize, bool)> {
         let (last, reduced) = (*self.written.last()?, self.reduced.last()?);
         if runs_on(last) {
@@ -277,10 +305,7 @@ impl Candidate<'_> {
             // One word with case has only its capital to tell the name ("Bill") from the common word ("bill");
             // a word in capitals, as in a heading or a shout, shows no case to go by. A family's plural is held to
             // the same case.
-            let ending = self.endings().iter().copied().find(|ending| {
-                word.written.strip_suffix(ending) == Some(last)
-                    || (in_capitals(word.written) && word.reduced.strip_suffix(ending) == Some(reduced.as_str()))
-            })?;
+            let ending = self.endings().iter().copied().find(|ending| in_case(word, last, reduced, ending))?;
             Some((word.written.len(), !ending.is_empty()))
         } else {
             // Two words or more tell a name from common words without its case, so they compare reduced, a family's
@@ -293,6 +318,15 @@ impl Candidate<'_> {
                 .find(|ending| word.reduced.strip_suffix(ending) == Some(reduced.as_str()))?;
             Some((word.written.len(), !ending.is_empty()))
         }
+    }
+
+    /// Whether `word`, the text's word in the place of the candidate's word `at`, is written in the case that word is,
+    /// or in capitals, as [`in_case`] tells, with an ending only where the candidate's last word may take one. A word
+    /// without case keeps it whatever it is.
+    fn keeps_case(&self, word: &Word, at: usize) -> bool {
+        let endings: &[&str] = if at + 1 == self.written.len() { self.endings() } else { &[""] };
+        !has_case(self.written[at])
+            || endings.iter().any(|ending| in_case(word, self.written[at], &self.reduced[at], ending))
     }
 
     /// The endings the text's word may add to the candidate's last word: none but a family's plural, on a surname
@@ -315,9 +349,11 @@ impl Candidate<'_> {
 }
 
 /// The marks in `between`, the text between two words: its characters but white space and the default-ignorable ones,
-/// each typographic form of a mark made the one form. A reader cannot see a default-ignorable character, so it must not
-/// part a name the reader sees whole, and a book may typeset a name with a curly apostrophe where extraction wrote a
-/// straight one.
+/// each typographic form of a mark made the one form: the curly quotes straight, U+2010 and U+2011 the hyphen, and
+/// U+30FB, U+FF65 and U+2022, the middle dot's other forms, U+00B7. A reader cannot see a default-ignorable character,
+/// so it must not part a name the reader sees whole; a book may typeset a name with a curly apostrophe where
+/// extraction wrote a straight one, and a series may write the dot inside a name as U+00B7 in one book and as U+2022
+/// in the next.
 fn marks(between: &str) -> String {
     between
         .chars()
@@ -326,9 +362,18 @@ fn marks(between: &str) -> String {
             '\u{2018}' | '\u{2019}' => '\'',
             '\u{201C}' | '\u{201D}' => '"',
             '\u{2010}' | '\u{2011}' => '-',
+            '\u{30FB}' | '\u{FF65}' | '\u{2022}' => '\u{B7}',
             c => c,
         })
         .collect()
+}
+
+/// Whether `between`, the text between two words, is one hyphen, in any of the forms [`marks`] makes `-`, with no white
+/// space on either side. The default-ignorable characters [`marks`] passes over may stand beside it, as a reader cannot
+/// see them. White space on either side, a line break among it, makes the hyphen a dash or a word broken at a line's
+/// end, not the join of two words.
+fn hyphen_alone(between: &str) -> bool {
+    marks(between) == "-" && !between.contains(char::is_whitespace)
 }
 
 /// Whether `marks` are some of `of`, in the order `of` has them: none, all, or some with the rest left out.
@@ -362,6 +407,13 @@ fn default_ignorable(c: char) -> bool {
         | '\u{1D173}'..='\u{1D17A}'
         | '\u{E0000}'..='\u{E0FFF}'
     )
+}
+
+/// Whether `word`, a word of the text, is `name_word` (`reduced` its reduced form) with `ending` on, written as the
+/// name writes it or in capitals, which show no case to go by.
+fn in_case(word: &Word, name_word: &str, reduced: &str, ending: &str) -> bool {
+    word.written.strip_suffix(ending) == Some(name_word)
+        || (in_capitals(word.written) && word.reduced.strip_suffix(ending) == Some(reduced))
 }
 
 /// Whether `word` is written in capitals: it has an upper-case letter and no lower-case one.
