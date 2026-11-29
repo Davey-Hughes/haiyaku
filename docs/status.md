@@ -1,6 +1,6 @@
 # Status
 
-Where haiyaku stands, what is decided, and what comes next. Updated 2026-11-27.
+Where haiyaku stands, what is decided, and what comes next. Updated 2026-11-28.
 
 ## Where it stands
 
@@ -91,7 +91,7 @@ that character's card. Its prototype, on 2026-11-24, served the English and
 Korean Sorcerer's Stone, Chamber of Secrets and Goblet of Fire, filled by
 0.2.0's CLI at the linking acceptance run's chapter ranges, every call
 answered from the reply cache. The prototype, the PR's design and its review
-raised O26 to O32 and part of O25 for haiyaku; O31 is closed already. They
+raised O26 to O32 and part of O25 for haiyaku; O25 and O31 are closed. They
 also raised O33, a match for each mention of a character in a text, which
 taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
 
@@ -138,6 +138,9 @@ taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
   Cast panel comes later.
 - The look-up is two general pieces, `cast_at` and a pure look-up over any cast
   ([the name look-up design](superpowers/specs/2026-11-23-haiyaku-name-lookup-design.md)).
+- A look-up reads a name across white space and some of the name's own
+  marks, in the name's order, and stops at any other mark
+  ([the stop at marks design](superpowers/specs/2026-11-28-haiyaku-stop-at-marks-design.md)).
 - Earlier books of the series show on the card when the reader's setting says
   so.
 - One character map per edition's series for now, with joining editions kept
@@ -156,12 +159,10 @@ taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
 
 ## Next
 
-1. The match mode O25 asks for, which stops a look-up reading a name across
-   a sentence's end, a closing quotation mark or a comma while still reading
-   a name's own marks; O25 says which those are and what is not decided.
-   taiyaku's character cards work without it; only their reading of a name
-   across a sentence's end, a closing quotation mark or a comma waits for
-   it, by the owner's decision of 2026-11-25.
+1. The 0.2.1 release, the first from CI: a PR that raises the version,
+   then the tag, as [releasing.md](releasing.md) says. Then taiyaku takes
+   it in its own lane: the bump, its known-wrong test turned into one of
+   the right answer, and the comma case added.
 
 ## Open
 
@@ -285,24 +286,11 @@ taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
   relative). A joint call for related characters who share a candidate,
   or dropping the first link and asking again, would remove it; the owner
   decides.
-- O25: Punctuation splits words, so the name look-up can match a name across
-  a sentence break: "Thanks, Ned. Marsh is waiting" tapped at "Ned" finds
-  Ned Marsh as a whole name over "Ned. Marsh" and hides Ned Hale. "Mr.
-  Marsh" needs the same rule, so a fix has to tell a title's full stop from
-  a sentence's. taiyaku's character cards (taiyaku PR #308) start a look-up
-  at a word before the tap when a name starting there reaches the tap, so
-  there the match reads forward from that word across a sentence's end or a
-  closing quotation mark to the tapped word; a test in taiyaku-library
-  records it as known wrong. The owner decided on 2026-11-25 that taiyaku
-  leaves it until haiyaku has a match mode that stops at punctuation, rather
-  than working around it. Besides a title's full stop, the mode must still
-  read an initial, an apostrophe or a hyphen inside a name as part of it.
-  Not decided: which marks it stops at, and how a full stop, or a closing
-  single quotation mark that is the same character as the apostrophe (’ or
-  '), is known to be a name's. taiyaku's known-wrong test holds the
-  sentence's-end and closing-quotation-mark cases only; a bare comma between
-  two names ("Ned, Marsh") is read across the same way, and no test holds
-  that case.
+- O25: Closed: the look-up reads a name of two words or more across white
+  space and some of the marks the name holds between those words, in their
+  order, and stops at any other mark ([the design](superpowers/specs/2026-11-28-haiyaku-stop-at-marks-design.md)).
+  taiyaku's known-wrong test changes in taiyaku's own lane once it takes
+  the release.
 - O26: Words that are no name, kept as a character's names. On taiyaku's
   character cards at its prototype (2026-11-24), English cards listed such
   words among a character's other names: "boy", and a room's sign written
@@ -393,3 +381,25 @@ taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
   then taiyaku's reader asks for it (taiyaku's O543, taiyaku PR #308). Not
   decided: the API's shape, and how a mention that fits several characters,
   such as a surname a family shares, is told apart.
+- O34: The look-up's list of the forms counted as one mark is closed. The
+  middle dots U+00B7, U+30FB and U+FF65 are not one mark, and U+00B4 or
+  U+FF07 written as an apostrophe, and an en dash written as a hyphen, are
+  not folded with the forms in the cast. So a name whose words the text
+  parts with one of those, where the cast writes another form, stops
+  matching. A name also stops matching where the book writes a mark between
+  its words and the cast writes only white space there: the book's
+  "Mary-Jane" against a cast "Mary Jane Holt", or the book's "ハリー・ポッター"
+  against a cast "ハリー ポッター". Extraction's check ignores punctuation, and
+  nothing makes the cast's marks the book's. Not decided: whether to widen
+  the list, to be settled when a book needs it, and whether marks that never
+  end a sentence, such as a hyphen or a middle dot, should pass any gap; the
+  apostrophe cannot, as it is also the closing single quotation mark.
+- O35: The word rule (`words.rs`, which extraction, linking and the look-up
+  share) parts a word at every character that is not a letter or a digit,
+  those that print nothing or combine with the letter before among them: a
+  soft hyphen a hyphenator wrote inside `Mar\u{AD}sh`, a variation selector
+  after a kanji, a combining accent in NFD text. So such a word matches no
+  name. The modifier letter apostrophe U+02BC goes the other way: it is a
+  letter to the word rule, so "OʼDell" is one word and matches no cast
+  "O'Dell". Not decided: whether the word rule should pass over the
+  characters that print nothing or combine.

@@ -66,6 +66,18 @@ pub struct Mention<'a> {
 /// does not name Bill, "BILL" does. A match of two words or more, a surname of two words among them, is in any
 /// case.
 ///
+/// Between two words of a match the text may hold white space and some of the marks the name holds between those words,
+/// in the name's order: none of them, all, or some with the rest left out. Any other character there, a full stop, a
+/// comma, a closing quotation mark or a dash, ends the match before the next word, as do the name's own marks out of
+/// their order, and the longest match that ends earlier is the answer. A sentence's end must not join two names, while
+/// "Mr. Marsh" and "O'Dell" carry their own marks, and fewer marks than the name holds are never a sentence's end: so
+/// "Ned. Marsh" names every Ned, "Mr Marsh" names Mr. Marsh, and a full stop passes only where the name holds one. The
+/// straight and curly single quotes, the curly apostrophe among them, are one mark, as are the straight and curly
+/// double quotes, and the hyphen with its forms U+2010 and U+2011. Between two words, Unicode's default-ignorable
+/// characters count as white space, since a reader cannot see them part a name: the soft hyphen, the zero-width
+/// characters, the bidi controls and the variation selectors among them. A line break is white space too, and whether a
+/// name may run across a paragraph is for the caller to say by the text it hands over.
+///
 /// A surname whose last word has case also names its family with "s" on that word, or "es" when the word ends in
 /// s, x, z, ch or sh: "Marshes" names every Marsh, "Holms" every Holm and "O'Dells" every O'Dell, but "Holmes"
 /// names no Holm. The ending is held to the surname's rule for case: as written or in capitals for a surname of
@@ -83,9 +95,14 @@ pub struct Mention<'a> {
 pub fn characters_named<'a>(cast: &'a Cast, text: &str) -> Vec<Mention<'a>> {
     let candidates: Vec<_> = cast.characters.iter().map(|character| (character, candidates(character))).collect();
     let longest = candidates.iter().flat_map(|(_, of)| of).map(|candidate| candidate.written.len()).max().unwrap_or(0);
+    let mut previous_end = None;
     let words: Vec<_> = word_spans(text)
         .take(longest)
-        .map(|(start, written)| Word { start, written, reduced: reduce(written) })
+        .map(|(start, written)| {
+            let between = previous_end.map_or("", |end| &text[end..start]);
+            previous_end = Some(start + written.len());
+            Word { start, marks: marks(between), written, reduced: reduce(written) }
+        })
         .collect();
 
     let best: Vec<_> = candidates.iter().filter_map(|(character, of)| best_match(character, of, &words)).collect();
@@ -100,10 +117,13 @@ pub fn characters_named<'a>(cast: &'a Cast, text: &str) -> Vec<Mention<'a>> {
     mentions
 }
 
-/// A word of the text: the byte offset it starts at, the word as written, and reduced.
+/// A word of the text: the byte offset it starts at, the marks between it and the word before, the word as written,
+/// and reduced.
 #[derive(Debug)]
 struct Word<'t> {
     start: usize,
+    /// As [`marks`] gives them; empty for the first word, as what comes before it is passed over.
+    marks: String,
     written: &'t str,
     reduced: String,
 }
@@ -117,6 +137,8 @@ struct Candidate<'a> {
     written: Vec<&'a str>,
     /// The same words, reduced.
     reduced: Vec<String>,
+    /// The marks the name holds between each two of its words, as [`marks`] gives them: one fewer than the words.
+    marks: Vec<String>,
 }
 
 /// What `character` may be named by, in the order that settles which of its longest matches is reported: each
@@ -131,8 +153,8 @@ fn candidates(character: &Character) -> Vec<Candidate<'_>> {
         .chain(given)
         .chain(surname)
         .filter_map(|(name, part, label)| {
-            let (written, reduced) = words_of(name, label?)?;
-            Some(Candidate { name, part, written, reduced })
+            let (written, reduced, marks) = words_of(name, label?)?;
+            Some(Candidate { name, part, written, reduced, marks })
         })
         // One letter or one syllable starts too many words to say who is meant (O15).
         .filter(|candidate| candidate.part != NamePart::Surname || stands_alone(&candidate.written.concat()))
@@ -147,27 +169,33 @@ fn candidates(character: &Character) -> Vec<Candidate<'_>> {
         .collect()
 }
 
-/// The words of `name` that `label` is, as the name writes them and reduced: the first run of the name's words
-/// that, reduced, are the label's words, or else, for a label of one word that ends in a Hangul syllable, a Han
-/// character or a kana, the label's own word. `None` otherwise, or when the label has no words, which keeps
-/// [`Candidate::written`] never empty. For the name's own text that is every word it has.
+/// The words of `name` that `label` is, as the name writes them and reduced, with the marks the name holds between each
+/// two of them: the first run of the name's words that, reduced, are the label's words, or else, for a label of one
+/// word that ends in a Hangul syllable, a Han character or a kana, the label's own word, which has no marks between
+/// words. `None` otherwise, or when the label has no words, which keeps [`Candidate::written`] never empty. For the
+/// name's own text that is every word it has.
 ///
 /// Extraction keeps a label whose reduced text lies anywhere inside the reduced name, and keeps it as the model
 /// wrote it, so a label may differ from the name in case ("Mcgregor" on Ada McGregor) or be part of one of its
 /// words ("Ada" on Adam Reed). Matched as written, the first would miss the case rule of a one-word match
 /// ("McGregor" would name nobody) and the second would name Adam Reed at every "Ada".
-fn words_of<'a>(name: &'a Name, label: &'a str) -> Option<(Vec<&'a str>, Vec<String>)> {
+fn words_of<'a>(name: &'a Name, label: &'a str) -> Option<(Vec<&'a str>, Vec<String>, Vec<String>)> {
     let (written, reduced): (Vec<_>, Vec<_>) = (written_words(label), reduced_words(label).collect());
     if reduced.is_empty() {
         return None;
     }
-    let words = written_words(&name.text);
-    let name_reduced: Vec<_> = reduced_words(&name.text).collect();
+    let spans: Vec<_> = word_spans(&name.text).collect();
+    let name_reduced: Vec<_> = spans.iter().map(|&(_, word)| reduce(word)).collect();
     match name_reduced.windows(reduced.len()).position(|run| run == reduced.as_slice()) {
-        Some(at) => Some((words[at..at + reduced.len()].to_vec(), reduced)),
+        Some(at) => {
+            let run = &spans[at..at + reduced.len()];
+            let between =
+                run.iter().zip(&run[1..]).map(|(&(start, word), &(next, _))| &name.text[start + word.len()..next]);
+            Some((run.iter().map(|&(_, word)| word).collect(), reduced, between.map(marks).collect()))
+        }
         // Korean and Japanese have no case and may write a name's parts without a space (山田太郎), so a label in
         // those scripts that lies inside a word of the name is a part of it, and its own spelling is the name's.
-        None if written.len() == 1 && runs_on(written[0]) => Some((written, reduced)),
+        None if written.len() == 1 && runs_on(written[0]) => Some((written, reduced, Vec::new())),
         None => None,
     }
 }
@@ -178,7 +206,7 @@ fn words_of<'a>(name: &'a Name, label: &'a str) -> Option<(Vec<&'a str>, Vec<Str
 fn too_common_alone(name: &Name) -> bool {
     let given = name.given.as_deref().and_then(|label| words_of(name, label));
     let surname = name.surname.as_deref().and_then(|label| words_of(name, label));
-    name.rank() == 0 || (given.is_none() && surname.is_some_and(|(surname, _)| !stands_alone(&surname.concat())))
+    name.rank() == 0 || (given.is_none() && surname.is_some_and(|(surname, ..)| !stands_alone(&surname.concat())))
 }
 
 /// How long a match is, as the longest match is judged: in words, then in bytes, then a match without a family's
@@ -214,8 +242,15 @@ fn best_match<'a>(
 impl Candidate<'_> {
     /// The length of the match this candidate makes, when it starts the text whose first words are `words`.
     fn length_in(&self, words: &[Word]) -> Option<Length> {
-        let (last, before) = words.get(..self.written.len())?.split_last()?;
+        let matched = words.get(..self.written.len())?;
+        let (last, before) = matched.split_last()?;
         if before.iter().zip(&self.reduced).any(|(word, reduced)| word.reduced != *reduced) {
+            return None;
+        }
+        // Fewer of the name's marks than it holds are never a sentence's end, so "Mr Marsh" names Mr. Marsh; a mark
+        // the name does not hold there, or its marks out of their order, part the words, so a full stop passes only
+        // where the name holds one.
+        if matched.iter().skip(1).zip(&self.marks).any(|(word, marks)| !some_of(&word.marks, marks)) {
             return None;
         }
         let (covered, plural) = self.ends_in(last)?;
@@ -277,6 +312,56 @@ impl Candidate<'_> {
             &["", "s"]
         }
     }
+}
+
+/// The marks in `between`, the text between two words: its characters but white space and the default-ignorable ones,
+/// each typographic form of a mark made the one form. A reader cannot see a default-ignorable character, so it must not
+/// part a name the reader sees whole, and a book may typeset a name with a curly apostrophe where extraction wrote a
+/// straight one.
+fn marks(between: &str) -> String {
+    between
+        .chars()
+        .filter(|&c| !c.is_whitespace() && !default_ignorable(c))
+        .map(|c| match c {
+            '\u{2018}' | '\u{2019}' => '\'',
+            '\u{201C}' | '\u{201D}' => '"',
+            '\u{2010}' | '\u{2011}' => '-',
+            c => c,
+        })
+        .collect()
+}
+
+/// Whether `marks` are some of `of`, in the order `of` has them: none, all, or some with the rest left out.
+fn some_of(marks: &str, of: &str) -> bool {
+    let mut of = of.chars();
+    // `any` consumes `of` through the mark it finds, so each mark must come after the one before it.
+    marks.chars().all(|mark| of.any(|held| held == mark))
+}
+
+/// Whether `c` has Unicode's Default_Ignorable_Code_Point property (DerivedCoreProperties.txt), written out as the
+/// crate carries no Unicode tables. The Hangul fillers among them are letters, which the word rule keeps inside a word,
+/// so they never reach [`marks`]; they are listed so that the rule is the whole property.
+fn default_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+        | '\u{34F}'
+        | '\u{61C}'
+        | '\u{115F}'..='\u{1160}'
+        | '\u{17B4}'..='\u{17B5}'
+        | '\u{180B}'..='\u{180F}'
+        | '\u{200B}'..='\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}'
+        | '\u{3164}'
+        | '\u{FE00}'..='\u{FE0F}'
+        | '\u{FEFF}'
+        | '\u{FFA0}'
+        | '\u{FFF0}'..='\u{FFF8}'
+        | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}'
+        | '\u{E0000}'..='\u{E0FFF}'
+    )
 }
 
 /// Whether `word` is written in capitals: it has an upper-case letter and no lower-case one.
