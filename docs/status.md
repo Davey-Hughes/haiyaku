@@ -88,12 +88,12 @@ between its words, as O25 asked
 ([the design](superpowers/specs/2026-11-28-haiyaku-stop-at-marks-design.md)).
 It is on crates.io, and taiyaku took it in taiyaku PR #328 on 2026-11-29.
 
-On main since 0.2.1, the look-up also reads one hyphen with no white space on
+In haiyaku 0.2.2 the look-up also reads one hyphen with no white space on
 either side where a name holds white space alone, the words beside it in the
 name's case or in capitals, and counts the middle dot's four forms as one
 mark, which closes O34
 ([the design](superpowers/specs/2026-11-29-haiyaku-hyphen-and-dot-design.md)).
-0.2.2 publishes it (Next).
+Its version is on main; its tag publishes it (Next).
 
 taiyaku's character cards, merged in taiyaku PR #308 on 2026-11-27, build on
 haiyaku from crates.io, 0.2.0 at first and 0.2.1 since taiyaku PR #328 (the
@@ -179,9 +179,8 @@ API work first.
 
 ## Next
 
-1. The 0.2.2 release: a PR that raises the version, then the owner's tag,
-   as [releasing.md](releasing.md) says. Then taiyaku takes it in its own
-   lane, and its stutter test's two marks
+1. Tag v0.2.2 on main, as [releasing.md](releasing.md) says. Then taiyaku
+   takes it in its own lane, and its stutter test's two marks
    (`a_stutter_is_looked_for_in_the_tapped_word_alone_and_after_its_start`)
    go back to the whole name.
 
