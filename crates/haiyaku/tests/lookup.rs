@@ -534,3 +534,69 @@ fn a_korean_name_stops_at_a_mark_between_its_words() {
     assert_eq!(found(&k, "네드. 모건이 왔다"), [("ned", Given, "네드 모건", 6)]);
     assert_eq!(found(&k, "에이다, 모건"), [("ada", Given, "에이다 모건", 9)]);
 }
+
+#[test]
+fn a_hyphen_alone_stands_for_the_space_a_name_holds() {
+    let e = english();
+    assert_eq!(found(&e, "Ned-Marsh rowed"), [("ned", Whole, "Ned Marsh", 9)]);
+    assert_eq!(found(&e, "Ned\u{2010}Marsh"), [("ned", Whole, "Ned Marsh", 11)]);
+    assert_eq!(found(&e, "Ned\u{2011}Marsh"), [("ned", Whole, "Ned Marsh", 11)]);
+    assert_eq!(found(&e, "Ned\u{ad}-Marsh"), [("ned", Whole, "Ned Marsh", 11)]);
+    assert_eq!(found(&e, "Ned-\u{200b}Marsh"), [("ned", Whole, "Ned Marsh", 12)]);
+    let mary = cast_of(vec![(1, introduced("mary", name("Mary Jane Holt", Some("Mary Jane"), Some("Holt"))))]);
+    assert_eq!(found(&mary, "Mary-Jane came"), [("mary", Given, "Mary Jane Holt", 9)]);
+    assert_eq!(found(&mary, "Mary-Jane Holt came"), [("mary", Whole, "Mary Jane Holt", 14)]);
+    assert_eq!(found(&mary, "Mary Jane-Holt came"), [("mary", Whole, "Mary Jane Holt", 14)]);
+    assert_eq!(found(&korean(), "에이다-모건"), [("ada", Whole, "에이다 모건", 16)]);
+}
+
+#[test]
+fn the_words_beside_a_hyphen_keep_the_names_case() {
+    let snow = cast_of(vec![(1, introduced("snow", name("Snow White", Some("Snow"), Some("White"))))]);
+    assert_eq!(found(&snow, "Snow-White came"), [("snow", Whole, "Snow White", 10)]);
+    assert_eq!(found(&snow, "SNOW-WHITE"), [("snow", Whole, "Snow White", 10)]);
+    assert_eq!(found(&snow, "snow-white linen"), []);
+    assert_eq!(found(&snow, "Snow-white linen"), [("snow", Given, "Snow White", 4)]);
+    assert_eq!(found(&snow, "snow-White"), []);
+    assert_eq!(found(&snow, "snow white linen"), [("snow", Whole, "Snow White", 10)]);
+    let fay = cast_of(vec![(1, introduced("fay", name("Morgan Le Fay", Some("Morgan"), Some("Le Fay"))))]);
+    assert_eq!(found(&fay, "Le-Fays came"), [("fay", Surname, "Morgan Le Fay", 7)]);
+    assert_eq!(found(&fay, "LE-FAYS"), [("fay", Surname, "Morgan Le Fay", 7)]);
+    assert_eq!(found(&fay, "le-Fays"), []);
+}
+
+#[test]
+fn a_dash_or_a_spaced_hyphen_still_parts_a_name() {
+    let e = english();
+    let every_ned = [("ned", Given, "Ned Marsh", 3), ("neddy", Given, "Ned Hale", 3)];
+    for text in [
+        "Ned--Marsh",
+        "Ned - Marsh",
+        "Ned -Marsh",
+        "Ned- Marsh",
+        "Ned-\nMarsh",
+        "Ned-\u{2010}Marsh",
+        "Ned\u{2013}Marsh",
+    ] {
+        assert_eq!(found(&e, text), every_ned, "{text:?}");
+    }
+    assert_eq!(found(&e, "Mr-Marsh"), []);
+}
+
+#[test]
+fn the_middle_dots_are_one_mark_and_never_a_space() {
+    let dotted = cast_of(vec![(1, introduced("mina", name("ミナ・ソラ", Some("ミナ"), Some("ソラ"))))]);
+    for (dot, len) in [('\u{30fb}', 15), ('\u{b7}', 14), ('\u{ff65}', 15), ('\u{2022}', 15)] {
+        // A letter would join the two words as one and test nothing about the gap.
+        assert!(!dot.is_alphanumeric(), "{dot:?}");
+        let text = format!("ミナ{dot}ソラ");
+        assert_eq!(found(&dotted, &text), [("mina", Whole, "ミナ・ソラ", len)], "{dot:?}");
+    }
+    assert_eq!(found(&dotted, "ミナ ソラ"), [("mina", Whole, "ミナ・ソラ", 13)]);
+    let han = cast_of(vec![(1, introduced("lin", name("林·小雨", Some("小雨"), Some("林"))))]);
+    assert_eq!(found(&han, "林\u{2022}小雨"), [("lin", Whole, "林·小雨", 12)]);
+    let spaced = cast_of(vec![(1, introduced("mina", name("ミナ ソラ", Some("ミナ"), Some("ソラ"))))]);
+    assert_eq!(found(&spaced, "ミナ・ソラ"), [("mina", Given, "ミナ ソラ", 6)]);
+    assert_eq!(found(&spaced, "ミナ\u{2022}ソラ"), [("mina", Given, "ミナ ソラ", 6)]);
+    assert_eq!(found(&korean(), "에이다·모건"), [("ada", Given, "에이다 모건", 9)]);
+}
