@@ -1,6 +1,6 @@
 # Status
 
-Where haiyaku stands, what is decided, and what comes next. Updated 2026-11-28.
+Where haiyaku stands, what is decided, and what comes next. Updated 2026-11-29.
 
 ## Where it stands
 
@@ -83,6 +83,11 @@ hold a book. The name rules that extraction, linking and the look-up share
 build without `extract`. 0.2.0 is on crates.io, and taiyaku PR #308's
 Cargo.lock resolves haiyaku 0.2.0 from it.
 
+haiyaku 0.2.1 makes the look-up stop at a mark that a name does not hold
+between its words, as O25 asked
+([the design](superpowers/specs/2026-11-28-haiyaku-stop-at-marks-design.md)).
+Its version is on main; its tag publishes it (Next).
+
 taiyaku's character cards, merged in taiyaku PR #308 on 2026-11-27, build on
 haiyaku 0.2.0 from crates.io (the name look-up design, "What taiyaku will do
 with this"): a tap on a name in taiyaku's book reader looks the name up in a
@@ -159,10 +164,10 @@ taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work first.
 
 ## Next
 
-1. The 0.2.1 release, the first from CI: a PR that raises the version,
-   then the tag, as [releasing.md](releasing.md) says. Then taiyaku takes
-   it in its own lane: the bump, its known-wrong test turned into one of
-   the right answer, and the comma case added.
+1. Tag v0.2.1 on main, the first release from CI, as
+   [releasing.md](releasing.md) says. Then taiyaku takes it in its own
+   lane: the bump, its known-wrong test turned into one of the right
+   answer, and the comma case added.
 
 ## Open
 
