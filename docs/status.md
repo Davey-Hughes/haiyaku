@@ -1,6 +1,6 @@
 # Status
 
-Where haiyaku stands, what is decided, and what comes next. Updated 2026-11-29.
+Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-01.
 
 ## Where it stands
 
@@ -174,6 +174,9 @@ API work first.
   of main reaches the GitHub mirror, or from a run started by hand on that
   tag when its push starts none, through crates.io's trusted publishing,
   with no stored token. [releasing.md](releasing.md) has the steps.
+- Every change lands as one squash commit through a pull request, merged with
+  `forge-merge`; CI checks the title's width and each squash message.
+  [pull-requests.md](pull-requests.md) has the rules.
 - The spike lives outside the workspace without the gates. Code leaves it only
   through a design doc and a plan.
 

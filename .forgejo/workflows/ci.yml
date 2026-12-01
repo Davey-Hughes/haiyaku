@@ -8,10 +8,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# The job clones with git rather than with actions/checkout. checkout is a
+# Every job clones with git rather than with actions/checkout. checkout is a
 # JavaScript action, and a JS action needs a node inside the job's container to
 # execute. rust:1-trixie carries none and this runner does not inject one, so a
-# job combining `container:` with any JS action dies before its first step.
+# job combining `container:` with any JS action dies before its first step. The
+# scripts job's image has node, and clones the same way all the same, so that no
+# job leans on an action.
 #
 # The clone is authenticated because the instance requires sign-in for all
 # content, so an anonymous fetch is refused even for a public repository. The
@@ -26,7 +28,8 @@ env:
 # `container.valid_volumes` admits only names matching `taiyaku-ci-*`.
 #
 # scripts/check-all.sh mirrors the steps from `Formatting` to `Test (without
-# extract and cli)`. When one changes here, change it there.
+# extract and cli)`, and the `scripts` job's test. When one changes here,
+# change it there.
 
 jobs:
   check:
@@ -94,3 +97,35 @@ jobs:
           fi
           rustup toolchain install "$msrv" --profile minimal
           cargo "+$msrv" check --workspace --all-targets --all-features --locked
+
+  # The tests of scripts/forge-commit-message.mjs, the script pr-title.yml and
+  # merge-message.yml run. Neither of those runs a test, so without this job the
+  # script's tests would run nowhere in CI. A job of its own because `check`'s
+  # image carries no node. Node and git alone: the tests stand a forge up on
+  # localhost and reach no network. It waits for no other job, as it shares no
+  # build with `check` and takes seconds. scripts/check-all.sh runs the same
+  # step: change it with this job.
+  scripts:
+    name: scripts
+    runs-on: docker
+    timeout-minutes: 10
+    # Exact, not a floating `node:26-trixie`: a runner keeps whichever copy of a
+    # floating tag it pulled last, so two runners could test on different nodes.
+    # It moves together with pr-title.yml's and merge-message.yml's.
+    container:
+      image: node:26.14.0-trixie
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+      # So the log says which node this was.
+      - run: node --version
+      - name: Test the commit-message script
+        run: node --test scripts/forge-commit-message.test.mjs
