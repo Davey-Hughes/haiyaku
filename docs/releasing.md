@@ -27,6 +27,41 @@ works this way is in
 
    Without it the run fails at "Get a crates.io token".
 
+## When the crate is new
+
+Trusted publishing cannot create a crate: crates.io refuses a trusted
+publishing token for a crate it does not have. So a new crate's first version
+goes by hand:
+
+1. Merge the version PR as in step 1 of Steps.
+2. On crates.io, in Account Settings, open API Tokens and make a token with
+   the publish-new scope for the crate name `haiyaku`.
+3. Publish from a clean checkout of main, so that the package records main's
+   commit:
+
+   ```sh
+   git fetch origin
+   git worktree add --detach <dir> origin/main
+   cd <dir>
+   read -s token
+   env CARGO_REGISTRY_TOKEN=$token cargo publish -p haiyaku --locked
+   ```
+
+   `read -s` (bash, zsh and fish alike) takes the pasted token without
+   showing it, so the token stays out of the shell's history. The variable
+   holds it for that one command and wins over any token `cargo login`
+   stored. Then remove the worktree with `git worktree remove <dir>`, and
+   revoke the token on crates.io.
+4. Add the trusted publisher, as step 2 of the section above says.
+5. Tag that commit and push the tag, as step 2 of Steps says, naming the
+   commit in place of `origin/main` if main has moved since. The run it
+   starts fails at "Publish", since crates.io has the version, and publishes
+   nothing.
+
+If the crate was deleted to make it new, crates.io holds the name for 24
+hours after the deletion. Publish soon after that, so that no one else takes
+the name.
+
 ## Steps
 
 1. Open a PR that raises `version` under `[workspace.package]` in
