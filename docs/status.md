@@ -1,6 +1,6 @@
 # Status
 
-Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-09.
+Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-10.
 
 ## Where it stands
 
@@ -80,38 +80,40 @@ the books it folded. `characters_named` finds the characters a text names,
 most recently seen first, with how much of the text each match covers and
 which name matched. `series_holding` gives the series and reading orders that
 hold a book. The name rules that extraction, linking and the look-up share
-build without `extract`. 0.2.0 was published to crates.io, and taiyaku
-PR #308's Cargo.lock resolved haiyaku 0.2.0 from it.
+build without `extract`. 0.2.0 was on crates.io until the crate was deleted
+(below), and taiyaku PR #308's Cargo.lock resolved haiyaku 0.2.0 from it.
 
 haiyaku 0.2.1 makes the look-up stop at a mark that a name does not hold
 between its words, as O25 asked
 ([the design](superpowers/specs/2026-11-28-haiyaku-stop-at-marks-design.md)).
-It was published to crates.io, and taiyaku took it in taiyaku PR #328 on
-2026-11-29.
+It too was on crates.io until the crate was deleted, and taiyaku took it in
+taiyaku PR #328 on 2026-11-29.
 
 In haiyaku 0.2.2 the look-up also reads one hyphen with no white space on
 either side where a name holds white space alone, the words beside it in the
 name's case or in capitals, and counts the middle dot's four forms as one
 mark, which closes O34
 ([the design](superpowers/specs/2026-11-29-haiyaku-hyphen-and-dot-design.md)).
-It was published to crates.io from its tag on 2026-11-29, and taiyaku took
-it in taiyaku PR #330 on 2026-11-30, which also put its stutter test's marks
-back to the whole name. Main's version is now 0.2.3, the same code under the
-new number the crate starts at once it is created again on crates.io
-(Decided, Next).
+It was published to crates.io on 2026-11-29 from its tag, since deleted,
+and taiyaku took it in taiyaku PR #330 on 2026-11-30, which also put its
+stutter test's marks back to the whole name. The owner deleted the crate on
+2026-12-09, and every version up to 0.2.2 went with it. On 2026-12-10 the
+owner created it again with 0.2.3, 0.2.2's code under a new number,
+published by hand from main as the new crate's first version (Decided).
 
 taiyaku's character cards, merged in taiyaku PR #308 on 2026-11-27, build on
-haiyaku from crates.io, 0.2.0 at first, 0.2.1 from taiyaku PR #328 and 0.2.2
-since taiyaku PR #330 (the name look-up design, "What taiyaku will do with
-this"): a tap on a name in taiyaku's book reader looks the name up in a cast
-folded from haiyaku's tables in taiyaku's library database, and shows that
-character's card. Its prototype, on 2026-11-24, served the English and Korean
-Sorcerer's Stone, Chamber of Secrets and Goblet of Fire, filled by 0.2.0's CLI
-at the linking acceptance run's chapter ranges, every call answered from the
-reply cache. The prototype, the PR's design and its review raised O26 to O32
-and part of O25 for haiyaku; O25 and O31 are closed. They also raised O33, a
-match for each mention of a character in a text, which taiyaku's O543 (taiyaku
-PR #308) says needs haiyaku API work first.
+haiyaku from crates.io, 0.2.0 at first, 0.2.1 from taiyaku PR #328, 0.2.2 from
+taiyaku PR #330 and 0.2.3 since taiyaku PR #397 (the name look-up design,
+"What taiyaku will do with this"): a tap on a name in taiyaku's book reader
+looks the name up in a cast folded from haiyaku's tables in taiyaku's library
+database, and shows that character's card. Its prototype, on 2026-11-24,
+served the English and Korean Sorcerer's Stone, Chamber of Secrets and Goblet
+of Fire, filled by 0.2.0's CLI at the linking acceptance run's chapter ranges,
+every call answered from the reply cache. The prototype, the PR's design and
+its review raised O26 to O32 and part of O25 for haiyaku; O25 and O31 are
+closed. They also raised O33, a match for each mention of a character in a
+text, which taiyaku's O543 (taiyaku PR #308) says needs haiyaku API work
+first.
 
 ## Decided
 
@@ -181,16 +183,18 @@ PR #308) says needs haiyaku API work first.
   with no stored token. A new crate's first version goes by hand, since
   trusted publishing cannot create a crate. [releasing.md](releasing.md) has
   the steps.
-- The owner deletes the haiyaku crate on crates.io and creates it again
-  (decided 2026-12-09), so that every published version records a commit on
-  main as rewritten on 2026-12-01: 0.1.0 to 0.2.2 record commits of the old
-  history. crates.io allows deleting a crate older than 72 hours that has one
-  owner, no dependents on crates.io and under 1000 downloads a month, which
-  haiyaku met on 2026-12-09. The new crate starts at 0.2.3,
-  0.2.2's code under a new number, so that no version number names two
-  different packages and the checksum taiyaku's Cargo.lock holds for 0.2.2
-  cannot clash with a second 0.2.2. The versions 0.1.0 to 0.2.2 go with the
-  old crate.
+- The owner deleted the haiyaku crate on crates.io on 2026-12-09 and created
+  it again with 0.2.3 on 2026-12-10, so that every published version records
+  a commit on main as rewritten on 2026-12-01: 0.1.0 to 0.2.2 recorded
+  commits of the old history. crates.io allows deleting a crate older than 72
+  hours that has one owner, no dependents on crates.io and under 1000
+  downloads a month, which haiyaku met on 2026-12-09. The new crate starts at
+  0.2.3, 0.2.2's code under a new number, so that no version number names two
+  different packages and the checksum taiyaku's Cargo.lock held for 0.2.2
+  cannot clash with a second 0.2.2. The versions 0.1.0 to 0.2.2 went with the
+  old crate, and so did its trusted publisher, which was added again. The old
+  tags v0.2.1 and v0.2.2 were deleted, and v0.2.3 is tagged on the commit
+  0.2.3 was published from.
 - Every change lands as one squash commit through a pull request, merged with
   `forge-merge`; CI checks the title's width and each squash message.
   [pull-requests.md](pull-requests.md) has the rules.
@@ -199,18 +203,8 @@ PR #308) says needs haiyaku API work first.
 
 ## Next
 
-1. The owner deletes the haiyaku crate on crates.io (Decided). crates.io
-   holds the name for 24 hours after the deletion. If crates.io refuses the
-   deletion, the crate stays and 0.2.3 is released the usual way, from its
-   tag.
-2. Then the owner publishes 0.2.3 by hand with an API token from main, as
-   [releasing.md](releasing.md) says under "When the crate is new", and adds
-   the trusted publisher again, since it went with the deleted crate.
-3. The old tags v0.2.1 and v0.2.2 are deleted, and v0.2.3 is tagged on main.
-4. taiyaku moves to 0.2.3 in its own lane: its Cargo.lock pins 0.2.2, which
-   the deletion removes from crates.io. Until then taiyaku's CI and any
-   fresh build of taiyaku cannot fetch haiyaku, so steps 2 to 4 follow as
-   soon as the hold ends.
+No release or lane is queued; which open item below comes next is the
+owner's call.
 
 ## Open
 
