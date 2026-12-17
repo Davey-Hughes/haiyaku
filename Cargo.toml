@@ -8,7 +8,7 @@ exclude = ["spike"]
 [workspace.package]
 version = "0.2.3"
 edition = "2024"
-# taiyaku's, since taiyaku builds haiyaku as a dependency: a higher floor here
+# At most taiyaku's, since taiyaku depends on haiyaku: a higher floor here
 # would raise taiyaku's. CI checks every target with every feature at this
 # version, and clippy's MSRV-gated lints read it.
 rust-version = "1.91"
