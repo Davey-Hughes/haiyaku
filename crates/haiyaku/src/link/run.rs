@@ -1,7 +1,8 @@
 //! The link step over one reading order: for each book after the first, each character it introduces, asked about
-//! name by name against the characters of the books before it, until a reply links it or its names run out.
+//! against the characters of the books before it as its names and evidence become known.
 
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::Value;
@@ -39,7 +40,7 @@ pub struct Report {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
     pub later: EntityKey,
-    /// The name that made the call, and its chapter.
+    /// The name that made the call (reused on a retry), and the chapter the call covers.
     pub name: String,
     pub chapter: u32,
     /// Each candidate's key and shown name, in the order listed.
@@ -103,7 +104,7 @@ pub enum Verdict {
 }
 
 /// How many of a later character's quotes a call sends at most: its first, which introduces it, and the latest
-/// before the end of the name's chapter. A long book's main character is named in hundreds of events, and every
+/// before the end of the call's chapter. A long book's main character is named in hundreds of events, and every
 /// call for it would otherwise carry them all.
 const QUOTES: usize = 12;
 
@@ -116,16 +117,19 @@ const QUOTES: usize = 12;
 /// made so far join it to a character the later book relates to the later one, either of the two counting with the
 /// characters the book joins with it by a same-as ([`Refusal::Related`]). A name that brings a candidate no earlier
 /// call for the character listed gets a call listing every candidate it brings; any other name gets none.
+/// After a call chooses none, the first later chapter with a distinct usable quote and no ordinary call can
+/// prompt one retry per character, listing only the candidates previously offered that still qualify.
 ///
 /// A reply links the character to the candidate it names only when its quote weighs [`MIN_QUOTE_WEIGHT`] or more,
 /// does so still with the names of the later character and of the candidates taken out of it, and is found in one
-/// of the later character's quotes the call sent. The link holds from the name that made the call, and ends the
-/// character's calls, so a character gets one link at most. Every link is a [`LinkMethod::Model`] link.
+/// of the later character's quotes the call sent. The link holds from the name or fresh evidence that prompted
+/// the call, and ends the character's calls, so a character gets one link at most. Every link is a
+/// [`LinkMethod::Model`] link.
 ///
 /// An earlier character turned down for a name goes into the report's `turned_down`, unless a call for the same later
 /// character lists it.
 ///
-/// A call sends nothing from past the end of its name's chapter. Each goes through the reply cache of the later
+/// A call sends nothing from past the end of its chapter. Each goes through the reply cache of the later
 /// book in `cache`, under `<cache>/<book sha256>/`, so that a run started again pays only for the calls no earlier
 /// run finished. `progress` is given each call once its verdict is known.
 ///
@@ -166,10 +170,10 @@ pub fn link_order(
     Ok((links, report))
 }
 
-/// The link of `later` to one of `earlier`, if a reply makes one: its names are asked about in order, as
-/// [`link_order`] says, each call with `ask`, until a call links it or its names run out. `related` holds the
-/// earlier characters turned down for `later` whatever its name, as [`Later::related`] gives them. Each call goes
-/// into `report` and to `progress`, and each earlier character turned down that no call listed into `report`.
+/// The link of `later` to one of `earlier`, if a reply makes one: its events are visited by chapter, as
+/// [`link_order`] says. `related` holds the earlier characters turned down for `later` whatever its name, as
+/// [`Later::related`] gives them. Each call goes into `report` and to `progress`, and each earlier character
+/// turned down that no call listed into `report`.
 fn link_character(
     later: &Later<'_>,
     earlier: &[Earlier<'_>],
@@ -178,56 +182,15 @@ fn link_character(
     report: &mut Report,
     progress: &mut dyn FnMut(&Call),
 ) -> Result<Option<Link>> {
-    // The candidates the calls for this character have listed so far, and the earlier characters turned down.
-    let mut listed: Vec<&EntityKey> = Vec::new();
-    let mut refused: Vec<TurnedDown> = Vec::new();
-    let mut linked = None;
-    for (event, name) in &later.names {
+    let mut call = |event: &Event, name: &Name, so_far: &[&Name], candidates: &[&Earlier<'_>], quotes| {
         let chapter = event.chapter;
-        let so_far: Vec<&Name> = later.names_to(chapter).collect();
-        let mut candidates: Vec<&Earlier<'_>> = Vec::new();
-        let mut turned_down = Vec::new();
-        for candidate in earlier {
-            match weigh(name, &so_far, candidate, related) {
-                Weighed::Apart => {}
-                Weighed::Candidate => candidates.push(candidate),
-                Weighed::TurnedDown(refusal) => {
-                    let key = &candidate.character.key;
-                    // Once for each reason: a turn-down for another reason than the one reported says something
-                    // the first does not, as a relative's link does after a title of the other sex.
-                    let reported = |earlier: &TurnedDown| {
-                        earlier.candidates.iter().any(|(other, _, why)| other == key && *why == refusal)
-                    };
-                    if !refused.iter().any(reported) {
-                        turned_down.push((key.clone(), candidate.character.name.text.clone(), refusal));
-                    }
-                }
-            }
-        }
-        if !turned_down.is_empty() {
-            refused.push(TurnedDown {
-                later: later.key.clone(),
-                name: name.text.clone(),
-                chapter,
-                candidates: turned_down,
-            });
-        }
-        if candidates.iter().all(|candidate| listed.contains(&&candidate.character.key)) {
-            continue;
-        }
-        for candidate in &candidates {
-            if !listed.contains(&&candidate.character.key) {
-                listed.push(&candidate.character.key);
-            }
-        }
-
         let title = &later.book.book.title;
         let sent = Sent {
             book: line(title),
             chapter,
             name: line(&name.text),
             names: once(so_far.iter().map(|name| line(&name.text))),
-            quotes: later.quotes_to(chapter),
+            quotes,
             candidates: candidates.iter().map(|candidate| candidate.listed()).collect(),
         };
         let reply = ask(&sent, &format!("{title}, chapter {chapter}, link call for the name {:?}", name.text))?;
@@ -237,8 +200,8 @@ fn link_character(
         // `fits` has seen to it that the candidate is a string or null and the quote a string.
         let chosen = reply.json.get("candidate").and_then(Value::as_str).map(str::to_owned);
         let quote = reply.json.get("quote").and_then(Value::as_str).unwrap_or_default().to_owned();
-        let verdict = verdict(chosen.as_deref(), &quote, &candidates, later, &sent.quotes);
-        linked = match &verdict {
+        let verdict = verdict(chosen.as_deref(), &quote, candidates, later, &sent.quotes);
+        let linked = match &verdict {
             Verdict::Linked(earlier) => Some(Link {
                 later: later.key.clone(),
                 earlier: earlier.clone(),
@@ -248,6 +211,7 @@ fn link_character(
             }),
             _ => None,
         };
+        let abstained = verdict == Verdict::NoneChosen;
         let call = Call {
             later: later.key.clone(),
             name: name.text.clone(),
@@ -262,17 +226,109 @@ fn link_character(
         };
         progress(&call);
         report.calls.push(call);
-        if linked.is_some() {
-            break;
+        Ok::<_, crate::Error>((linked, abstained))
+    };
+
+    let mut listed = HashSet::new();
+    let mut refused = Vec::new();
+    let mut linked = None;
+    let mut abstained_on = None;
+    let mut retry_spent = false;
+    let mut so_far = Vec::new();
+    'chapters: for events in later.events.chunk_by(|a, b| a.chapter == b.chapter) {
+        let chapter = events[0].chapter;
+        let names = events.iter().filter_map(|event| name_of(event).map(|(_, name)| (*event, name)));
+        so_far.extend(names.clone().map(|(_, name)| name));
+        let mut ordinary = false;
+        for (event, name) in names {
+            let candidates = candidates_for_name(later, event, name, &so_far, earlier, related, &mut refused);
+            let mut new_candidate = false;
+            for candidate in &candidates {
+                new_candidate |= listed.insert(&candidate.character.key);
+            }
+            if !new_candidate {
+                continue;
+            }
+            ordinary = true;
+            let (link, abstained) = call(event, name, &so_far, &candidates, later.quotes_to(chapter))?;
+            if link.is_some() {
+                linked = link;
+                break 'chapters;
+            }
+            abstained_on = abstained.then_some(name);
+        }
+
+        // An ordinary call has already seen this chapter's evidence, even if it chose none.
+        if ordinary || retry_spent {
+            continue;
+        }
+        let Some(name) = abstained_on else { continue };
+        let candidates: Vec<_> = earlier
+            .iter()
+            .filter(|candidate| {
+                listed.contains(&candidate.character.key)
+                    && so_far.iter().any(|name| matches!(weigh(name, &so_far, candidate, related), Weighed::Candidate))
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let quotes = later.quotes_to(chapter);
+        if let Some(event) = later.fresh_evidence(events, &candidates, &quotes) {
+            retry_spent = true;
+            (linked, _) = call(event, name, &so_far, &candidates, quotes)?;
+            if linked.is_some() {
+                break;
+            }
         }
     }
     // A candidate one name turns down and another brings to a call was weighed by the model after all: a line saying
     // it was turned down would read as if it never was.
     for turned_down in &mut refused {
-        turned_down.candidates.retain(|(key, _, _)| !listed.contains(&key));
+        turned_down.candidates.retain(|(key, _, _)| !listed.contains(key));
     }
     report.turned_down.extend(refused.into_iter().filter(|turned_down| !turned_down.candidates.is_empty()));
     Ok(linked)
+}
+
+/// The candidates an ordinary name call would list, recording any new reason an earlier character was refused.
+fn candidates_for_name<'a>(
+    later: &Later<'_>,
+    event: &Event,
+    name: &Name,
+    so_far: &[&Name],
+    earlier: &'a [Earlier<'_>],
+    related: &[(EntityKey, Refusal)],
+    refused: &mut Vec<TurnedDown>,
+) -> Vec<&'a Earlier<'a>> {
+    let mut candidates = Vec::new();
+    let mut turned_down = Vec::new();
+    for candidate in earlier {
+        match weigh(name, so_far, candidate, related) {
+            Weighed::Apart => {}
+            Weighed::Candidate => candidates.push(candidate),
+            Weighed::TurnedDown(refusal) => {
+                let key = &candidate.character.key;
+                // A different reason says something the first does not, as a relative's link does after a title
+                // of the other sex.
+                let reported = |earlier: &TurnedDown| {
+                    earlier.candidates.iter().any(|(other, _, why)| other == key && *why == refusal)
+                };
+                if !refused.iter().any(reported) {
+                    turned_down.push((key.clone(), candidate.character.name.text.clone(), refusal));
+                }
+            }
+        }
+    }
+    if !turned_down.is_empty() {
+        refused.push(TurnedDown {
+            later: later.key.clone(),
+            name: name.text.clone(),
+            chapter: event.chapter,
+            candidates: turned_down,
+        });
+    }
+    candidates
 }
 
 /// What the rules make of an earlier character for a later character's name.
@@ -328,10 +384,21 @@ fn verdict(
     if weight(quote) < MIN_QUOTE_WEIGHT {
         return Verdict::QuoteTooShort;
     }
+    if !has_evidence_weight(quote, later, candidates) {
+        return Verdict::QuoteIsAName;
+    }
+    // One sent quote at a time: two run together could make a quote that neither holds.
+    if !sent.iter().any(|text| quote_in(text, quote).is_ok()) {
+        return Verdict::QuoteNotFound;
+    }
+    Verdict::Linked(candidate.character.key.clone())
+}
+
+/// Whether `quote` still weighs enough without the characters' names. Even a name recorded in a later chapter
+/// cannot serve as evidence; scheduling and validation must agree on this.
+fn has_evidence_weight(quote: &str, later: &Later<'_>, candidates: &[&Earlier<'_>]) -> bool {
     let mut names: Vec<String> = later
-        .names
-        .iter()
-        .map(|(_, name)| *name)
+        .names()
         .chain(candidates.iter().flat_map(|listed| listed.names.iter().copied()))
         .map(|name| reduce(&name.text))
         .filter(|name| !name.is_empty())
@@ -340,14 +407,7 @@ fn verdict(
     // the rest of the longer one to count as words of the quote.
     names.sort_by_key(|name| Reverse(name.len()));
     let rest = names.iter().fold(reduce(quote), |rest, name| rest.replace(name.as_str(), ""));
-    if weight(&rest) < MIN_QUOTE_WEIGHT {
-        return Verdict::QuoteIsAName;
-    }
-    // One sent quote at a time: two run together could make a quote that neither holds.
-    if !sent.iter().any(|text| quote_in(text, quote).is_ok()) {
-        return Verdict::QuoteNotFound;
-    }
-    Verdict::Linked(candidate.character.key.clone())
+    weight(&rest) >= MIN_QUOTE_WEIGHT
 }
 
 /// A character of the books before the one being linked, with what the name rules weigh and what a call lists.
@@ -409,22 +469,19 @@ impl<'a> Earlier<'a> {
 struct Later<'a> {
     book: &'a BookLog,
     key: EntityKey,
-    /// Its own `Introduced`, `Named` and `Alias` events, in `seq` order, each with the name it gives.
-    names: Vec<(&'a Event, &'a Name)>,
+    /// The events that name it, in `seq` order.
+    events: Vec<&'a Event>,
 }
 
 impl<'a> Later<'a> {
     fn new(book: &'a BookLog, id: &str) -> Later<'a> {
-        let names = book
-            .events
-            .iter()
-            .filter_map(|event| name_of(event).filter(|(entity, _)| *entity == id).map(|(_, name)| (event, name)));
-        Later { book, key: EntityKey { book: book.book.sha256.clone(), id: id.to_owned() }, names: names.collect() }
+        let events = book.events.iter().filter(|event| names_it(event, id)).collect();
+        Later { book, key: EntityKey { book: book.book.sha256.clone(), id: id.to_owned() }, events }
     }
 
-    /// Its names given by the end of `chapter`.
-    fn names_to(&self, chapter: u32) -> impl Iterator<Item = &'a Name> {
-        self.names.iter().filter(move |(event, _)| event.chapter <= chapter).map(|(_, name)| *name)
+    /// Its own `Introduced`, `Named` and `Alias` names.
+    fn names(&self) -> impl Iterator<Item = &'a Name> {
+        self.events.iter().filter_map(|event| name_of(event).map(|(_, name)| name))
     }
 
     /// The earlier characters that `links` join a relative of it to, each with the [`Refusal::Related`] that turns
@@ -453,13 +510,35 @@ impl<'a> Later<'a> {
     /// The quotes of the events of its book to the end of `chapter` that name it, each text once, in `seq` order;
     /// past [`QUOTES`] of them, the first and the latest.
     fn quotes_to(&self, chapter: u32) -> Vec<String> {
-        let id = &self.key.id;
-        let events = self.book.events.iter().filter(|event| event.chapter <= chapter && names_it(event, id));
+        let events = self.events.iter().take_while(|event| event.chapter <= chapter);
         let mut quotes = once(events.map(|event| line(&event.quote)));
         if quotes.len() > QUOTES {
             quotes.drain(1..quotes.len() - (QUOTES - 1));
         }
         quotes
+    }
+
+    /// The first event in this chapter with usable evidence in the prompt that no earlier chapter supplied.
+    /// Compare whole quotes using the same reduction as reply matching.
+    fn fresh_evidence(
+        &self,
+        events: &[&'a Event],
+        candidates: &[&Earlier<'_>],
+        quotes: &[String],
+    ) -> Option<&'a Event> {
+        let earlier_quotes: HashSet<_> = self
+            .events
+            .iter()
+            .take_while(|event| event.chapter < events[0].chapter)
+            .map(|event| reduce(&event.quote))
+            .collect();
+        events.iter().copied().find(|event| {
+            let quote = line(&event.quote);
+            quotes.contains(&quote)
+                && !earlier_quotes.contains(&reduce(&quote))
+                && weight(&quote) >= MIN_QUOTE_WEIGHT
+                && has_evidence_weight(&quote, self, candidates)
+        })
     }
 }
 

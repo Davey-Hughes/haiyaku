@@ -13,7 +13,9 @@ use common::{db, keeper, keepers, keepers_light, keepers_links, keepers_return};
 use haiyaku::fold::EntityKey;
 use haiyaku::link::{Call, Refusal, Report, TurnedDown, Verdict, link_order};
 use haiyaku::llm::{Backend, Replay, Reply, Request};
-use haiyaku::log::{BookLog, Entity, EntityKind, Event, EventBody, Name, Position, RelationKind, Sex};
+use haiyaku::log::{
+    BookLog, Chapter, Document, Entity, EntityKind, Event, EventBody, Name, Position, RelationKind, Sex,
+};
 use haiyaku::store::{Link, LinkMethod, put_links, put_series, read_links, write_book};
 use haiyaku::{Error, Result, fold_series};
 use serde_json::{Value, json};
@@ -49,13 +51,26 @@ fn verdicts(report: &Report) -> Vec<Verdict> {
     report.calls.iter().map(|call| call.verdict.clone()).collect()
 }
 
-/// A book of three chapters laid out as the keepers' books are, whose hash is `hash_digit` 64 times over, with
+/// A book laid out as the keepers' books are, whose hash is `hash_digit` 64 times over, with
 /// the characters `ids` and `events`.
 fn book(hash_digit: char, title: &str, ids: &[&str], events: Vec<Event>) -> BookLog {
     let mut log = keepers_return();
     log.book.sha256 = hash_digit.to_string().repeat(64);
     log.book.title = title.into();
     log.entities = ids.iter().map(|id| Entity { id: (*id).into(), kind: EntityKind::Character }).collect();
+    if events.iter().any(|event| event.chapter == 4) {
+        log.chapters.push(Chapter {
+            number: 4,
+            toc_entry: 4,
+            title: "Chapter 4".into(),
+            seconds: 0.0,
+            cost_usd: None,
+            kept: 1,
+            rejected: 0,
+        });
+        log.documents.last_mut().unwrap().ordinal = 5;
+        log.documents.insert(4, Document { ordinal: 4, path: "chapter4.xhtml".into(), chapter: Some(4) });
+    }
     log.events = events;
     log
 }
@@ -509,9 +524,8 @@ fn two_later_characters_that_no_relation_joins_both_link() {
     assert_eq!((replay.remaining(), report.turned_down), (0, vec![]));
 }
 
-#[test]
-fn next_name_lists_every_candidate_its_name_brings() {
-    let earlier = book(
+fn marsh_keepers() -> BookLog {
+    book(
         'e',
         "The Marsh Light",
         &["ada", "ned"],
@@ -532,7 +546,12 @@ fn next_name_lists_every_candidate_its_name_brings() {
                 introduced("ned", name("Ned Marsh", Some("Ned"), Some("Marsh"))),
             ),
         ],
-    );
+    )
+}
+
+#[test]
+fn next_name_lists_every_candidate_its_name_brings() {
+    let earlier = marsh_keepers();
     let later = book(
         'f',
         "The Marsh Return",
@@ -573,10 +592,172 @@ fn next_name_lists_every_candidate_its_name_brings() {
 }
 
 #[test]
+fn retry_on_fresh_evidence() {
+    let first = "Captain Reed brought the boat round the point.";
+    let repunctuated = "“Captain Reed brought the boat round the point!”";
+    let epithet = "Orin of the Outer Shoal";
+    let fresh = "He still carried the keeper's brass lantern.";
+    let future = "He returned the lantern to the wreck diver.";
+    let later = book(
+        'e',
+        "The Reed Boat",
+        &["captain"],
+        vec![
+            event(1, 1, 0, first, introduced("captain", name("Captain Reed", None, Some("Reed")))),
+            event(2, 2, 0, "CAPTAIN REED brought the boat\nround the point.", appeared("captain")),
+            event(3, 2, 1, "the stranger", appeared("captain")),
+            event(4, 2, 2, "He ran.", appeared("captain")),
+            event(5, 2, 3, epithet, appeared("captain")),
+            event(6, 2, 4, repunctuated, appeared("captain")),
+            event(7, 3, 7, fresh, appeared("captain")),
+            event(8, 3, 8, "He left the boat beside the old jetty.", appeared("captain")),
+            event(9, 4, 0, future, alias("captain", name(epithet, Some("Orin"), None))),
+        ],
+    );
+    let logs = [keeper(), later];
+    let cache = TempDir::new().unwrap();
+    let recorder = Recorder::new(vec![none(), reply("e1", fresh)]);
+    let (links, report) = link(&logs, &recorder, Some(cache.path())).unwrap();
+    let chapters: Vec<_> = report.calls.iter().map(|call| call.chapter).collect();
+    assert_eq!(chapters, [1, 3]);
+
+    let tom = key(&logs[0], "tom");
+    let captain = key(&logs[1], "captain");
+    assert_eq!(verdicts(&report), [Verdict::NoneChosen, Verdict::Linked(tom.clone())]);
+    assert_eq!(report.calls[1].name, "Captain Reed");
+    assert_eq!(
+        links,
+        [Link {
+            later: captain.clone(),
+            earlier: tom.clone(),
+            method: LinkMethod::Model { quote: fresh.into() },
+            chapter: 3,
+            at: Position { document: 3, block: 7 },
+        }]
+    );
+    let asked = recorder.asked.borrow();
+    assert!(!asked[0].user.contains(fresh));
+    assert!(asked[1].user.contains(fresh));
+    assert!(asked[1].user.contains("- CAPTAIN REED brought the boat round the point.\n"));
+    assert!(asked[1].user.contains(&format!("- {repunctuated}\n")));
+    // The epithet appears as chapter 2 text, but is not known as a name until chapter 4.
+    assert!(asked[1].user.contains(epithet));
+    assert!(asked[1].user.contains("The later character's names, to the end of chapter 3:\n- Captain Reed\n\n"));
+    assert!(asked.iter().all(|call| !call.user.contains(future)));
+
+    let before = fold_series(&logs, Some(2), &links);
+    assert!(before.characters.iter().any(|character| character.key == tom));
+    assert!(before.characters.iter().any(|character| character.key == captain));
+    let after = fold_series(&logs, Some(3), &links);
+    assert!(!after.characters.iter().any(|character| character.key == captain));
+    assert!(after.characters.iter().any(|character| character.key == tom && character.merged.contains(&captain)));
+
+    let cached = link(&logs, &Replay::new(vec![]), Some(cache.path())).unwrap();
+    assert_eq!(cached, (links, report));
+}
+
+#[test]
+fn an_abstaining_retry_leaves_only_ordinary_calls() {
+    let later = book(
+        'f',
+        "The Marsh Return",
+        &["keeper"],
+        vec![
+            event(
+                1,
+                1,
+                0,
+                "The keeper came down to meet the boat.",
+                introduced("keeper", name("the keeper", None, None)),
+            ),
+            event(2, 2, 0, "She trimmed the wick before the boat arrived.", appeared("keeper")),
+            event(3, 3, 0, "She carried lamp oil up the winding steps.", appeared("keeper")),
+            event(
+                4,
+                4,
+                0,
+                "Marsh, said the harbourmaster, you are wanted.",
+                alias("keeper", name("Marsh", None, Some("Marsh"))),
+            ),
+        ],
+    );
+    let logs = [marsh_keepers(), later];
+    let (links, report) = link(&logs, &Replay::new(vec![none(), none(), none()]), None).unwrap();
+    let chapters: Vec<_> = report.calls.iter().map(|call| call.chapter).collect();
+    assert_eq!(chapters, [1, 2, 4]);
+    assert_eq!(verdicts(&report), [Verdict::NoneChosen, Verdict::NoneChosen, Verdict::NoneChosen]);
+    assert_eq!(report.calls[2].name, "Marsh");
+    assert!(report.calls[2].candidates.iter().any(|(candidate, _)| *candidate == key(&logs[0], "ned")));
+    assert!(links.is_empty());
+}
+
+#[test]
+fn an_ordinary_call_takes_priority_and_the_retry_rechecks_candidates() {
+    let fresh = "Ada Marsh carried lamp oil up the winding steps.";
+    let later = book(
+        'f',
+        "The Marsh Return",
+        &["keeper"],
+        vec![
+            event(
+                1,
+                1,
+                0,
+                "The keeper came down to meet the boat.",
+                introduced("keeper", name("the keeper", None, None)),
+            ),
+            event(2, 2, 0, "She trimmed the wick before the boat arrived.", appeared("keeper")),
+            event(3, 2, 1, "Marsh.", alias("keeper", name("Marsh", None, Some("Marsh")))),
+            event(4, 3, 0, "Ada Marsh.", alias("keeper", name("Ada Marsh", Some("Ada"), Some("Marsh")))),
+            event(5, 3, 1, fresh, appeared("keeper")),
+        ],
+    );
+    let logs = [marsh_keepers(), later];
+    let (links, report) = link(&logs, &Replay::new(vec![none(), none(), reply("e1", fresh)]), None).unwrap();
+    let chapters: Vec<_> = report.calls.iter().map(|call| call.chapter).collect();
+    assert_eq!(chapters, [1, 2, 3]);
+    let ada = (key(&logs[0], "ada"), "Ada Marsh".into());
+    let ned = (key(&logs[0], "ned"), "Ned Marsh".into());
+    assert_eq!(report.calls[1].candidates, [ada.clone(), ned]);
+    assert_eq!(report.calls[2].candidates, std::slice::from_ref(&ada));
+    assert_eq!(verdicts(&report), [Verdict::NoneChosen, Verdict::NoneChosen, Verdict::Linked(ada.0)]);
+    assert_eq!(report.calls[2].name, "Marsh");
+    assert_eq!(links[0].at, Position { document: 3, block: 1 });
+
+    // A rejected choice on the ordinary chapter 2 call supersedes the chapter 1 abstention.
+    let (links, report) = link(&logs, &Replay::new(vec![none(), reply("e1", "Marsh")]), None).unwrap();
+    assert_eq!(verdicts(&report), [Verdict::NoneChosen, Verdict::QuoteTooShort]);
+    assert!(links.is_empty());
+}
+
+#[test]
+fn all_listed_candidates_can_conflict_by_the_retry_chapter() {
+    let later = book(
+        'e',
+        "The Reed Boat",
+        &["reed"],
+        vec![
+            event(1, 1, 0, "Reed moored at the jetty.", introduced("reed", name("Reed", None, Some("Reed")))),
+            event(
+                2,
+                2,
+                0,
+                "Sam Reed brought the boat round the point.",
+                alias("reed", name("Sam Reed", Some("Sam"), Some("Reed"))),
+            ),
+        ],
+    );
+    let (links, report) = link(&[keeper(), later], &Replay::new(vec![none()]), None).unwrap();
+    assert_eq!(verdicts(&report), [Verdict::NoneChosen]);
+    assert!(report.turned_down.is_empty());
+    assert!(links.is_empty());
+}
+
+#[test]
 fn quotes_stop_at_the_names_chapter() {
     let quote = |seq: u32| format!("The old sailor said his piece, line {seq:02}.");
-    // Fifteen events name the sailor by the end of chapter 2, where "Tom" brings a candidate, and three more after.
-    let events = (1..=18)
+    // Fifteen events name the sailor by the end of chapter 2, where "Tom" brings a candidate, and thirteen after.
+    let events = (1..=28)
         .map(|seq| {
             let chapter = match seq {
                 1..=8 => 1,
@@ -592,15 +773,18 @@ fn quotes_stop_at_the_names_chapter() {
         })
         .collect();
     let later = book('e', "The Old Sailor", &["sailor"], events);
-    let recorder = Recorder::new(vec![none()]);
-    link(&[keeper(), later], &recorder, None).unwrap();
+    let recorder = Recorder::new(vec![none(), reply("e1", &quote(18))]);
+    let (links, _) = link(&[keeper(), later], &recorder, None).unwrap();
 
     let asked = recorder.asked.into_inner();
-    let [Asked { user, .. }] = asked.as_slice() else { panic!("{asked:#?}") };
-    let sent: Vec<u32> = (1..=18).filter(|seq| user.contains(&quote(*seq))).collect();
+    let [Asked { user, .. }, retry] = asked.as_slice() else { panic!("{asked:#?}") };
+    let sent: Vec<u32> = (1..=28).filter(|seq| user.contains(&quote(*seq))).collect();
     assert_eq!(sent, [1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], "{user}");
     let at: Vec<usize> = sent.iter().map(|seq| user.find(&quote(*seq)).unwrap()).collect();
     assert!(at.is_sorted(), "{user}");
+    let sent: Vec<u32> = (1..=28).filter(|seq| retry.user.contains(&quote(*seq))).collect();
+    assert_eq!(sent, [1, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28], "{}", retry.user);
+    assert_eq!(links[0].at, Position { document: 3, block: 18 });
 }
 
 /// A quote of the captain's that his one call sends.
@@ -627,6 +811,7 @@ fn captain_reed() -> [BookLog; 2] {
 fn quote_not_sent_links_nothing() {
     let logs = captain_reed();
     let sent = CAPTAIN_SENT;
+    // Chapter 2 has usable evidence, but a rejected choice alone does not earn a retry.
     for (answer, verdict) in [
         (reply("e1", "The captain sailed home before the storm."), Verdict::QuoteNotFound),
         (reply("e1", "round the point. He tied up at the jetty"), Verdict::QuoteNotFound),
@@ -671,11 +856,12 @@ fn a_ref_is_read_without_its_case_and_the_spaces_around_it() {
 fn a_reply_that_writes_out_none_chooses_none() {
     let logs = captain_reed();
     for chosen in ["", " ", "none", "None", " NONE\n", "null", "Null", "\tnull "] {
-        let (links, report) = link(&logs, &Replay::new(vec![reply(chosen, "")]), None).unwrap();
-        let [call] = report.calls.as_slice() else { panic!("{:#?}", report.calls) };
+        let (links, report) = link(&logs, &Replay::new(vec![reply(chosen, ""), none()]), None).unwrap();
+        let [call, retry] = report.calls.as_slice() else { panic!("{:#?}", report.calls) };
         assert_eq!(call.verdict, Verdict::NoneChosen, "{chosen:?}");
         assert_eq!(links, [], "{chosen:?}");
         assert_eq!(call.answer.as_deref(), Some(chosen));
+        assert_eq!((retry.chapter, &retry.verdict), (2, &Verdict::NoneChosen));
     }
 }
 

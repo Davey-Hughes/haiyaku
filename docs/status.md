@@ -1,6 +1,6 @@
 # Status
 
-Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-10.
+Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-28.
 
 ## Where it stands
 
@@ -56,7 +56,9 @@ an earlier book that a later character's names could match goes to the
 model, and a link counts only on a quote found in what the call sent. The
 first of a later character's names that has candidates gets one call
 listing them all; until a call links, each later name that brings a
-candidate not asked about yet gets a call of its own. `export` writes the
+candidate not asked about yet gets a call of its own. After the model
+chooses none, `link` can make one extra call when a later chapter adds a
+usable quote and no ordinary call is due (O21). `export` writes the
 sidecar of a book, or of a series, which carries its books' logs with the
 series and its links, so nothing has to be imported before it.
 `show --series` prints the cast of a book read after the books before it
@@ -139,10 +141,11 @@ first.
   (composable). The link step compares names without titles and turns
   down a pair whose given names or surnames conflict, or whose titles
   state different sexes, or whose earlier character it has already linked
-  to a relative of the later one. Every other possible match, an equal
-  full name included, goes to the model, one call per later character
-  listing all its candidates
-  ([the linking design](superpowers/specs/2026-11-22-haiyaku-linking-design.md)).
+  to a relative of the later one. Names that bring new candidates get a
+  model call. After the model chooses none, new evidence can prompt one
+  extra call per later character
+  ([the linking design](superpowers/specs/2026-11-22-haiyaku-linking-design.md),
+  [the retry design](superpowers/specs/2026-12-28-haiyaku-link-retry-design.md)).
 - The cast cuts at the last chapter the reader finished, never mid-chapter;
   the cut holds for a tap on a name too.
 - v1 links Korean series as well as English ones.
@@ -313,6 +316,25 @@ owner's call.
   misses Madam Pomfrey and Mrs. Norris for unlabelled or mislabelled name
   parts. A looser name match would send more candidates to the model, at
   the cost of more calls.
+
+  A link can also be missed when the model sees the right candidate and
+  chooses none. In the seven English books, Half-Blood Prince chapter 1
+  offered both earlier entries for Sirius Black. The model chose none.
+  Later chapters supplied more evidence but no new candidate for Sirius.
+  Kreacher linked to his earlier entry and Sirius stayed separate, so from
+  chapter 3 Kreacher's card lists Sirius Black twice.
+  Adding just the link from Sirius in Half-Blood Prince to Sirius in
+  Prisoner of Azkaban removed the duplicate in a copy of the run.
+
+  After the model chooses none, `link` now asks once more per character in
+  the first later chapter with a distinct usable quote in the prompt and
+  no ordinary call. It rechecks previously offered candidates against the
+  names known by then. A rejected choice does not earn a retry. Replay
+  tests with invented books verify the call limit and show that a link
+  takes effect at the evidence chapter. The seven-book cache has no reply
+  for the extra call, so what the model would choose and the effect on
+  link counts are unmeasured. Rerunning `link` can make new billable calls
+  (O22); the name matching rules above still apply.
 - O22: Linking's cost and the series page's size. Goblet of Fire's linking
   costs 0.43 USD in English and 0.38 in Korean, over goal 7's 0.3 USD a
   book (the linking design). The series page of a three-book order is

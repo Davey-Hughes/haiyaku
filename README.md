@@ -24,6 +24,14 @@ each order across its books with a model, `haiyaku export` writes the
 sidecar of a book or of a series, and
 `haiyaku show <book.epub> --series <file>` shows a book's cast after the
 books before it in a reading order.
+
+`link` asks about a character when a name brings a new candidate. If the
+model chooses none, it can ask once more about still eligible candidates
+in the first later chapter with a new usable quote and no ordinary call.
+A name alone is not evidence. A link found on the retry takes effect from
+the chapter that supplied the new evidence. Rerunning `link` can make new
+billable calls when the retry has no cached reply.
+
 [docs/status.md](docs/status.md) says where the project stands.
 
 ## License
