@@ -84,6 +84,12 @@ boundaries and titles still match; the batch continues with the next story.
 Failed batches leave completed stories committed; a rerun skips those logs
 unless replacing and can reuse cached replies for unfinished stories.
 
+The [collection run on Chiang's Exhalation](notes.md#collection-extraction-chiangs-exhalation-2026-12-28)
+extracted nine stories in 18 chapters. After a sidecar import, the block
+lookups returned the expected story and cast for every story block.
+Eight stories had only one chapter, so `cast_at_block` returned an
+empty cast throughout each of them (O37).
+
 The `haiyaku` binary (the `cli` feature, on by default) has six
 commands. `extract` lists a book's table of contents, or extracts a range
 of its entries into the database, by default
@@ -564,3 +570,10 @@ owner's call.
   mean a dash there, and since U+2022 counts as a middle dot, a spaced list
   bullet "林 • 小雨" names a cast's 林·小雨. Not decided: whether white space beside
   a held hyphen or dot should part the name.
+- O37: When to show a character within a chapter. A tap includes only
+  finished chapters. In a story with one chapter, the story's own cast
+  stays empty even on the last block, though `show --at 1` can show the
+  finished story's cast. Eight of the nine stories in the Chiang run had
+  one chapter. An event records the block where its evidence quote
+  starts. The words that establish a fact can come later. What can a
+  tap safely show before the end of the chapter?

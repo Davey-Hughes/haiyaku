@@ -3,6 +3,42 @@
 Findings and measurements that are not worth a design doc but should not be
 worked out again. Newest section first.
 
+## Collection extraction: Chiang's Exhalation, 2026-12-28
+
+The draft check below found all nine stories. The cover and title page
+had no text blocks. Replacing the other proposals with two exclusions for
+front and back matter cleared the errors. In *The Lifecycle of Software
+Objects* we used the ten numbered headings as chapter starts. The other
+eight stories kept one chapter each. The reviewed draft passed without
+warnings and estimated 36 calls for 18 chapters.
+
+The 36 Claude Sonnet calls reported 322.8 seconds of model time and an
+estimated cost of $2.20. The checks accepted 308 items and rejected one
+family relation in *Omphalos* whose evidence could not be found.
+With 44 aliases the logs held 352 events. All 352 evidence positions
+matched the source blocks, including one introduction for which the
+check used the name in place of the supplied evidence.
+
+The nine final casts held 113 characters between them. *What's Expected
+of Us* had an unnamed narrator and the model proposed no characters.
+In *Lifecycle* we checked eight names. Each appeared in the cast after
+the chapter that first mentioned it and stayed there through the end
+of the story. We did not grade every identity or relation.
+
+After we imported a sidecar with the first three stories, `cast_at_block`
+returned no cast at the start of each remaining story. Importing the full
+sidecar twice left all nine layouts and logs equal to the originals.
+For all 2,381 story blocks, `story_at` identified the expected story and
+`cast_at_block` returned its cast through the last finished chapter.
+The 96 blocks outside the stories gave no cast.
+In the eight stories with one chapter, the cutoff stayed at zero even
+on the last block (O37).
+
+Repeating extraction with `--all-stories` skipped all nine stories
+without changing the stored data. After extraction into a fresh database
+using only cached replies, `show` gave the same results at all 27 chapter
+cutoffs, counting chapter zero in each story.
+
 ## Collection draft acceptance, 2026-12-28
 
 On all six editions, `collection --out` exited 0 and `collection --check`
