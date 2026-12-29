@@ -3,6 +3,47 @@
 Findings and measurements that are not worth a design doc but should not be
 worked out again. Newest section first.
 
+## Collection draft acceptance, 2026-12-28
+
+On all six editions, `collection --out` exited 0 and `collection --check`
+exited 1 with outstanding draft errors. Each check left its draft
+byte-for-byte unchanged and estimated zero calls for the unreviewed draft.
+Only the local editor ran.
+
+| Edition | Navigation entries | Resolved / proposed story ranges | Resolved / proposed chapter ranges | Check errors |
+| --- | ---: | ---: | ---: | --- |
+| Arden Shakespeare | 1,012 | 46 / 46 | 808 / 812 | 3 broken targets, 1 boundary order |
+| Aesop | 287 | 280 / 284 | 280 / 284 | 6 broken-target diagnostics, 4 groups of possible overlaps |
+| Borges | 1 | 6 / 7 | 6 / 7 | 2 broken targets, 1 group of possible overlaps |
+| Sherlock Holmes (Heirloom) | 148 | 4 / 12 | 112 / 140 | 41 broken targets, 12 other overlap diagnostics and 8 groups of possible overlaps |
+| Chiang | 19 | 12 / 13 | 12 / 13 | 3 broken targets, 1 group of possible overlaps |
+| Hemingway | 79 | 5 / 5 | 73 / 73 | 1 broken target |
+
+- **Arden:** All 37 plays have distinct starts. Hamlet has 20 distinct
+  resolved scene starts and one pending chapter row for material before the
+  first scene. A Romeo and Juliet scene points to a missing anchor, and
+  the preceding act anchor has no following block. Nine other proposed
+  stories are single-chapter rows that need review.
+- **Aesop:** All 284 fable starts are represented. Two anchors are inside
+  paragraphs; each leaves its fable's start and its predecessor's end
+  unresolved. The remaining 280 story ranges have distinct starts. The
+  four unresolved ranges account for all 560 possible-overlap notices,
+  which the check groups by the unresolved story.
+- **Borges:** The lone navigation entry points to an empty document. The
+  draft and check both warn that the edition needs a manual division. Six
+  resolved text-heading candidates are ambiguous, and the navigation
+  candidate is unresolved.
+- **Holmes:** Four volumes contain 144 child entries. Six mixed-volume and
+  two other grouping warnings flag the proposed splits for review.
+  Eighteen distinct linked anchors have no following block. Only four
+  proposed story ranges resolve, and each of those has two chapters.
+- **Chiang:** All nine stories have resolved ranges. Four other proposed
+  rows include front and back matter; the unresolved empty title page
+  accounts for the 12 possible overlaps. **Hemingway:** Three proposals
+  group the 71 nested entries as 50, 14 and 7 chapters. Two more proposals
+  have one chapter each. All five divisions are ambiguous, and the empty
+  cover is the only check error.
+
 ## Library scan for O34, 2026-11-29: 627 EPUBs
 
 O34 asked whether a mark that never ends a sentence may stand for a space a

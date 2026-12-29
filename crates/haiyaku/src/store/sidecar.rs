@@ -1,21 +1,23 @@
-//! A sidecar: a SQLite file of its own that carries one book's log, or a series with every book of its orders
-//! and their links, from one database to another. And the hash of a file, which is what ties a book's sidecar
-//! to its book.
+//! SQLite sidecars carry a book's log, a collection's layouts and logs, or a series with its ordered members
+//! and links. The physical file's hash ties a book or collection to its sidecar.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use rusqlite::backup::{Backup, StepResult};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, ffi};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 
-use super::book::{check_hash, check_log, write_log};
+use super::book::{check_hash, check_standalone_log, write_standalone_in};
+use super::collection::{
+    check_story, has_book, layout_for_log, read_block_version, require_standalone, write_story_in,
+};
 use super::series::{check_links, check_series, write_links, write_series};
 use super::{
-    Link, SCHEMA_VERSION, Series, in_snapshot, migrate, put_links, put_series, read_book, read_links, read_series,
-    require_foreign_keys, schema_version, write_book,
+    Link, SCHEMA_VERSION, Series, StoryLayout, in_snapshot, migrate, migrated_copy, read_book, read_layout, read_links,
+    read_series, require_foreign_keys, schema_version, story_key, write_book,
 };
 use crate::log::BookLog;
 use crate::{Error, Result};
@@ -56,20 +58,34 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 /// # Errors
 ///
 /// [`Error::NotFound`] naming `book <sha256>` when no such book is stored, and then no file is created.
-/// [`Error::Invalid`] when `path` has no file name, or the stored log breaks a rule of [`write_book`], which
-/// writes the sidecar. [`Error::Io`] and [`Error::Sqlite`] when the file cannot be written; `path` is then
-/// as it was.
+/// [`Error::Invalid`] when `path` has no file name, `sha256` belongs to a collection file or a story log,
+/// or the stored log breaks a rule of [`write_book`], which writes the sidecar. [`Error::Io`] and
+/// [`Error::Sqlite`] when the file cannot be written; `path` is then as it was.
 pub fn export_book(conn: &Connection, sha256: &str, path: &Path) -> Result<()> {
     // Read before any file exists: an unknown book must leave nothing behind.
-    let log = read_book(conn, sha256)?;
+    let log = in_snapshot(conn, |conn| read_standalone(conn, sha256))?;
     // The code that writes a book to any database, so a sidecar cannot hold what an import would refuse.
     export(path, |sidecar| write_book(sidecar, &log))
 }
 
-/// Writes the series to a sidecar at `path`: a new SQLite file at [`SCHEMA_VERSION`] that holds every book its
-/// orders hold, the series and each order's links, all read from one state of the database. A link names
-/// characters by the ids of the logs it was made against, and those ids need not mean the same characters in
-/// another extraction of the book, so the logs travel with the links.
+/// Writes every completed story of the physical EPUB `file`, with its layout, to a sidecar at `path`.
+///
+/// The layouts and logs come from one database snapshot. Publication replaces the file atomically, as in
+/// [`export_book`].
+///
+/// # Errors
+///
+/// [`Error::NotFound`] when `file` has no stored collection. [`Error::Invalid`] for an invalid hash, layout
+/// or log. [`Error::Io`] and [`Error::Sqlite`] when the sidecar cannot be written.
+pub fn export_collection(conn: &Connection, file: &str, path: &Path) -> Result<()> {
+    check_hash(file)?;
+    let members = in_snapshot(conn, |conn| read_collection(conn, file))?;
+    export(path, |sidecar| store_members(sidecar, &members))
+}
+
+/// Writes the series to a sidecar at `path`: a new SQLite file at [`SCHEMA_VERSION`] with its ordered members,
+/// including the layouts for member stories, and each order's links, all from one database snapshot.
+/// A link names characters by the ids of the logs it was made against, so the logs travel with the links.
 ///
 /// The file is written as [`export_book`] writes one: under another name in `path`'s directory, then renamed
 /// over `path`. A sidecar already at `path` is replaced.
@@ -77,30 +93,12 @@ pub fn export_book(conn: &Connection, sha256: &str, path: &Path) -> Result<()> {
 /// # Errors
 ///
 /// [`Error::NotFound`] naming `series <name>` when no such series is stored, and then no file is created.
-/// [`Error::Invalid`] when `path` has no file name, or what is stored breaks a rule of [`write_book`],
-/// [`put_series`] or [`put_links`], which write the sidecar. [`Error::Io`] and [`Error::Sqlite`] when the file
-/// cannot be written; `path` is then as it was.
+/// [`Error::Invalid`] when `path` has no file name or what is stored is inconsistent. [`Error::Io`] and
+/// [`Error::Sqlite`] when the file cannot be written; `path` is then as it was.
 pub fn export_series(conn: &Connection, series: &str, path: &Path) -> Result<()> {
     // Read before any file exists: an unknown series must leave nothing behind.
     let whole = read_whole_series(conn, series)?;
-    export(path, |sidecar| {
-        // The code that writes to any database, so a sidecar cannot hold what an import would refuse.
-        for log in &whole.logs {
-            write_book(sidecar, log)?;
-        }
-        put_series(sidecar, &whole.series)?;
-        for (order, links) in whole.series.orders.iter().zip(&whole.links) {
-            // An order's links were made over its own books' logs, in its sequence, and put_links refuses others.
-            let made_over: Vec<BookLog> = order
-                .books
-                .iter()
-                .filter_map(|book| whole.logs.iter().find(|log| log.book.sha256 == *book))
-                .cloned()
-                .collect();
-            put_links(sidecar, &whole.series.name, &order.name, links, &made_over)?;
-        }
-        Ok(())
-    })
+    export(path, |sidecar| whole.store(sidecar))
 }
 
 /// Stores the book of the sidecar at `sidecar` in `conn`, as [`write_book`] does: in one transaction, in
@@ -127,17 +125,49 @@ pub fn import_book(conn: &mut Connection, sidecar: &Path, expected_sha256: &str)
     // import the book and then find it nowhere.
     check_hash(expected_sha256)?;
     let source = open_sidecar(sidecar)?;
-    let log = only_book(&source, expected_sha256)?;
+    let log = in_snapshot(&source, |source| only_book(source, expected_sha256))?;
     write_book(conn, &log)
 }
 
-/// Stores the series of the sidecar at `sidecar` in `conn`, with its books and its links, in one transaction.
+/// Imports a collection sidecar for the physical EPUB `expected_sha256`.
+///
+/// The source is opened read-only. A matching layout can replace a changed log; unrelated stories are
+/// retained. All logs and layouts are written together or the destination is left unchanged.
+///
+/// # Errors
+///
+/// [`Error::HashMismatch`] for a different physical file. [`Error::Invalid`] for an invalid hash, malformed
+/// sidecar or incompatible destination layout. [`Error::SchemaTooNew`] for an unsupported schema,
+/// [`Error::ForeignKeysOff`] if foreign keys are disabled in `conn`, or [`Error::Sqlite`] for database errors.
+pub fn import_collection(conn: &mut Connection, path: &Path, expected_sha256: &str) -> Result<()> {
+    check_hash(expected_sha256)?;
+    require_foreign_keys(conn)?;
+    let source = open_sidecar(path)?;
+    let members = in_snapshot(&source, |source| {
+        let files: Vec<String> = source
+            .prepare("SELECT file FROM main.haiyaku_collection ORDER BY file")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        match files.as_slice() {
+            [file] if file == expected_sha256 => {}
+            [file] => return Err(Error::HashMismatch { expected: expected_sha256.into(), found: file.clone() }),
+            _ => return Err(Error::Invalid("a collection sidecar must hold exactly one physical file".into())),
+        }
+        require_count(source, "haiyaku_series", 0)?;
+        let members = read_collection(source, expected_sha256)?;
+        check_membership(source, &members)?;
+        Ok(members)
+    })?;
+    store_members(conn, &members)
+}
+
+/// Stores the series of the sidecar at `sidecar` in `conn`, with its books, layouts and links, in one transaction.
 /// Returns the series stored.
 ///
-/// Each book is stored as [`write_book`] stores it, in the order the series' orders first list them: a log
-/// that differs from the one stored for its book replaces it and drops every stored link to or from that book,
+/// Members are stored in the order the series' orders first list them. A log
+/// that differs from the stored log replaces it and drops every stored link to or from that book,
 /// in every series, while the log the book already has keeps them. Then the series replaces the stored one of
-/// its name, as [`put_series`] does, and each order's links are stored as [`put_links`] stores them: the
+/// its name, as [`super::put_series`] does, and each order's links are stored as [`super::put_links`] stores them: the
 /// links that arrive are the ones made against the logs that arrive with them.
 ///
 /// The sidecar is opened read-only and never written to, as by [`import_book`], and one written at an older
@@ -149,47 +179,28 @@ pub fn import_book(conn: &mut Connection, sidecar: &Path, expected_sha256: &str)
 ///
 /// - [`Error::ForeignKeysOff`] when `PRAGMA foreign_keys` is off on `conn`.
 /// - [`Error::Invalid`] when the file is a database with no haiyaku tables, or its version table has lost its
-///   row; when it does not hold exactly one series, or an order of it lists a book it does not hold; and when
-///   a log, the series or a link breaks a rule of [`write_book`], [`put_series`] or [`put_links`].
+///   row; when it does not hold exactly one series, or an order of it lists a book it does not hold; or when
+///   the sidecar includes nonmembers, or a log, layout, series or link is inconsistent.
 /// - [`Error::SchemaTooNew`] when a later haiyaku wrote the sidecar.
 /// - [`Error::Sqlite`] when the file is missing or is not a SQLite database, when `conn` refuses a row, and
 ///   when `conn` is already inside a transaction.
 pub fn import_series(conn: &mut Connection, sidecar: &Path) -> Result<Series> {
     // The writes below rely on the foreign keys to take the child rows of a replaced log's events, and a replaced
-    // series' orders with their books and links. A replaced log's links are not among them: `write_log` deletes
-    // those itself.
+    // series' orders with their books and links. Replacing a log deletes its links explicitly.
     require_foreign_keys(conn)?;
     let source = open_sidecar(sidecar)?;
-    let whole = in_snapshot(&source, |source| read_whole_series(source, &only_series(source, sidecar)?)).map_err(
-        |e| match e {
-            // The series was just found, and its orders with it, so what is not found is a book an order lists.
-            // The schema refuses that in a file written with the foreign keys on.
-            Error::NotFound(what) => {
-                Error::Invalid(format!("{} lists {what} in an order and does not hold it", sidecar.display()))
-            }
-            e => e,
-        },
-    )?;
-    // Before the write lock is taken, so a sidecar that breaks one of these keeps no other writer waiting.
-    for log in &whole.logs {
-        check_log(log)?;
-    }
-    check_series(&whole.series)?;
-    for (order, links) in whole.series.orders.iter().zip(&whole.links) {
-        check_links(&whole.series.name, &order.name, links)?;
-    }
-
-    // Immediate, as in `write_book`: the write lock before the stored logs are read. Dropping the transaction on
-    // an error rolls back every book, the series and the links with it.
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    for log in &whole.logs {
-        write_log(&tx, log)?;
-    }
-    write_series(&tx, &whole.series)?;
-    for (order, links) in whole.series.orders.iter().zip(&whole.links) {
-        write_links(&tx, &whole.series.name, &order.name, links)?;
-    }
-    tx.commit()?;
+    let whole = in_snapshot(&source, |source| {
+        let whole = read_whole_series(source, &only_series(source, sidecar)?)?;
+        check_membership(source, &whole.members)?;
+        Ok(whole)
+    })
+    .map_err(|e| match e {
+        Error::NotFound(what) => {
+            Error::Invalid(format!("{} lists {what} in an order and does not hold it", sidecar.display()))
+        }
+        e => e,
+    })?;
+    whole.store(conn)?;
     Ok(whole.series)
 }
 
@@ -197,9 +208,78 @@ pub fn import_series(conn: &mut Connection, sidecar: &Path) -> Result<Series> {
 struct WholeSeries {
     series: Series,
     /// The log of every book of the series' orders, in the order they first list them.
-    logs: Vec<BookLog>,
+    members: Vec<Member>,
     /// Each order's links, in the order of `series.orders`.
     links: Vec<Vec<Link>>,
+}
+
+impl WholeSeries {
+    fn store(&self, conn: &mut Connection) -> Result<()> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_members(&tx, &self.members)?;
+        write_series(&tx, &self.series)?;
+        for (order, links) in self.series.orders.iter().zip(&self.links) {
+            write_links(&tx, &self.series.name, &order.name, links)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+struct Member {
+    log: BookLog,
+    layout: Option<StoryLayout>,
+}
+
+fn store_members(conn: &mut Connection, members: &[Member]) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    write_members(&tx, members)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn write_members(conn: &Connection, members: &[Member]) -> Result<()> {
+    for member in members {
+        match &member.layout {
+            Some(layout) => write_story_in(conn, layout, &member.log, true)?,
+            None => write_standalone_in(conn, &member.log)?,
+        }
+    }
+    Ok(())
+}
+
+fn read_collection(conn: &Connection, file: &str) -> Result<Vec<Member>> {
+    if !conn.table_exists(Some("main"), "haiyaku_collection")? || read_block_version(conn, file)?.is_none() {
+        return Err(Error::NotFound(format!("collection file {file}")));
+    }
+    let layouts = read_layout(conn, file)?;
+    if layouts.is_empty() {
+        return Err(Error::Invalid(format!("collection file {file} has no completed stories")));
+    }
+    layouts
+        .into_iter()
+        .map(|layout| {
+            let key = story_key(file, &layout.id)?;
+            read_member(conn, &key, Some(layout)).map_err(|error| match error {
+                Error::NotFound(what) => Error::Invalid(format!("collection file {file} is missing {what}")),
+                error => error,
+            })
+        })
+        .collect()
+}
+
+fn read_member(conn: &Connection, key: &str, layout: Option<StoryLayout>) -> Result<Member> {
+    let log = read_book(conn, key)?;
+    if let Some(layout) = &layout {
+        check_story(layout, &log)?;
+        if has_book(conn, &layout.file)? {
+            return Err(Error::Invalid(format!("file {} also holds a log under its physical hash", layout.file)));
+        }
+    } else {
+        require_standalone(conn, key)?;
+        check_standalone_log(&log)?;
+    }
+    Ok(Member { log, layout })
 }
 
 /// The series `name` and what its sidecar carries with it, read from one state of the database: links read
@@ -207,16 +287,57 @@ struct WholeSeries {
 fn read_whole_series(conn: &Connection, name: &str) -> Result<WholeSeries> {
     in_snapshot(conn, |conn| {
         let series = read_series(conn, name)?;
-        let mut books: Vec<&str> = Vec::new();
-        for book in series.orders.iter().flat_map(|order| &order.books) {
-            if !books.contains(&book.as_str()) {
-                books.push(book);
-            }
-        }
-        let logs = books.into_iter().map(|sha256| read_book(conn, sha256)).collect::<Result<_>>()?;
-        let links = series.orders.iter().map(|order| read_links(conn, name, &order.name)).collect::<Result<_>>()?;
-        Ok(WholeSeries { series, logs, links })
+        check_series(&series)?;
+        let has_layouts = conn.table_exists(Some("main"), "haiyaku_story")?;
+        let mut seen = HashSet::new();
+        let members = series
+            .orders
+            .iter()
+            .flat_map(|order| &order.books)
+            .filter(|key| seen.insert(key.as_str()))
+            .map(|key| {
+                let layout = if has_layouts { layout_for_log(conn, key)? } else { None };
+                read_member(conn, key, layout)
+            })
+            .collect::<Result<_>>()?;
+        let links = series
+            .orders
+            .iter()
+            .map(|order| {
+                let links = read_links(conn, name, &order.name)?;
+                check_links(name, &order.name, &links)?;
+                Ok(links)
+            })
+            .collect::<Result<_>>()?;
+        Ok(WholeSeries { series, members, links })
     })
+}
+
+/// A sidecar can have been edited with foreign keys off, including rows our member queries would never see.
+fn check_membership(source: &Connection, members: &[Member]) -> Result<()> {
+    let layouts: Vec<_> = members.iter().filter_map(|member| member.layout.as_ref()).collect();
+    let files: HashSet<_> = layouts.iter().map(|layout| &layout.file).collect();
+    require_count(source, "haiyaku_book", members.len())?;
+    require_count(source, "haiyaku_story", layouts.len())?;
+    require_count(source, "haiyaku_collection", files.len())?;
+    for table in
+        ["haiyaku_collection_document", "haiyaku_story_chapter", "haiyaku_order", "haiyaku_order_book", "haiyaku_link"]
+    {
+        let orphan: Option<String> =
+            source.query_row(&format!("PRAGMA main.foreign_key_check({table})"), [], |row| row.get(0)).optional()?;
+        if orphan.is_some() {
+            return Err(Error::Invalid(format!("sidecar has an orphan row in {table}")));
+        }
+    }
+    Ok(())
+}
+
+fn require_count(source: &Connection, table: &str, expected: usize) -> Result<()> {
+    let actual: i64 = source.query_row(&format!("SELECT count(*) FROM main.{table}"), [], |row| row.get(0))?;
+    if usize::try_from(actual) != Ok(expected) {
+        return Err(Error::Invalid(format!("sidecar holds {actual} rows in {table}, expected {expected}")));
+    }
+    Ok(())
 }
 
 /// Writes a sidecar to `path`: `fill` writes its rows to a new file beside `path`, which is then renamed
@@ -279,30 +400,14 @@ fn write_sidecar(file: &Path, fill: impl FnOnce(&mut Connection) -> Result<()>) 
     Ok(())
 }
 
-/// The sidecar's database, copied into memory and brought to [`SCHEMA_VERSION`] there: a migration writes,
-/// and the file must stay as it is.
-fn migrated_copy(file: &Connection) -> Result<Connection> {
-    let mut copy = Connection::open_in_memory()?;
-    // As on every database a migration runs against: one that moves rows relies on the foreign keys to
-    // refuse what it gets wrong.
-    copy.pragma_update(None, "foreign_keys", true)?;
-    // -1 copies every page in the one step, so a step that is not the last is one that could not read the
-    // file: a writer held it locked for longer than the connection waits.
-    if Backup::new(file, &mut copy)?.step(-1)? != StepResult::Done {
-        return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_BUSY), None).into());
-    }
-    migrate(&copy)?;
-    Ok(copy)
-}
-
 /// The log of the one book in `sidecar`, which has to be the book `expected`.
 fn only_book(sidecar: &Connection, expected: &str) -> Result<BookLog> {
     let books: Vec<String> = sidecar
-        .prepare("SELECT sha256 FROM haiyaku_book ORDER BY sha256")?
+        .prepare("SELECT sha256 FROM main.haiyaku_book ORDER BY sha256")?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let found = match books.as_slice() {
-        [only] if only == expected => return read_book(sidecar, expected),
+        [only] if only == expected => return read_standalone(sidecar, expected),
         [only] => only.clone(),
         [] => "no book".to_owned(),
         several => format!("{} books", several.len()),
@@ -310,10 +415,16 @@ fn only_book(sidecar: &Connection, expected: &str) -> Result<BookLog> {
     Err(Error::HashMismatch { expected: expected.to_owned(), found })
 }
 
+/// Reads a standalone log in the caller's snapshot without detaching a story from its layout.
+fn read_standalone(conn: &Connection, hash: &str) -> Result<BookLog> {
+    require_standalone(conn, hash)?;
+    read_book(conn, hash)
+}
+
 /// The name of the one series in `source`, the database of the sidecar at `sidecar`.
 fn only_series(source: &Connection, sidecar: &Path) -> Result<String> {
     let names: Vec<String> = source
-        .prepare("SELECT name FROM haiyaku_series ORDER BY name")?
+        .prepare("SELECT name FROM main.haiyaku_series ORDER BY name")?
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     match names.as_slice() {

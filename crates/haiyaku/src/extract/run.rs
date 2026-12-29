@@ -11,9 +11,9 @@ use super::check::{Rejected, check, check_reveals, reveal_schema, schema};
 use super::prompt::{PROMPT_VERSION, SYSTEM, prompt, reveal_prompt};
 use super::roster::Roster;
 use crate::Result;
-use crate::book::Book;
+use crate::book::{Book, ChapterText};
 use crate::llm::{Backend, Request};
-use crate::log::{BookLog, BookRecord, Chapter};
+use crate::log::{BookLog, BookRecord, Chapter, Document};
 
 /// Which chapters [`extract_book`] extracts, and where it keeps what it is told.
 #[derive(Debug, Clone)]
@@ -63,14 +63,44 @@ pub fn extract_book(
     progress: &mut dyn FnMut(&Chapter),
 ) -> Result<BookLog> {
     let chapters = book.chapters(options.first, options.last)?;
-    let cache = options.cache.map(|dir| Cache::new(dir, &book.sha256));
+    extract_chapters(
+        record(&book.sha256, &book.title, &book.language, backend, options.extracted_at),
+        book.document_rows(&chapters),
+        &chapters,
+        backend,
+        options.cache,
+        progress,
+    )
+}
+
+pub(super) fn record(key: &str, title: &str, language: &str, backend: &dyn Backend, extracted_at: &str) -> BookRecord {
+    BookRecord {
+        sha256: key.to_owned(),
+        title: title.to_owned(),
+        language: language.to_owned(),
+        backend: backend.name().to_owned(),
+        model: backend.model().to_owned(),
+        prompt_version: PROMPT_VERSION,
+        extracted_at: extracted_at.to_owned(),
+    }
+}
+
+pub(super) fn extract_chapters(
+    book: BookRecord,
+    documents: Vec<Document>,
+    chapters: &[ChapterText],
+    backend: &dyn Backend,
+    cache: Option<&Path>,
+    progress: &mut dyn FnMut(&Chapter),
+) -> Result<BookLog> {
+    let cache = cache.map(|dir| Cache::new(dir, &book.sha256));
     let schema = schema();
     let schema_text = schema.to_string();
     let reveal_schema = reveal_schema();
     let reveal_schema_text = reveal_schema.to_string();
     let mut roster = Roster::new();
     let mut rows = Vec::with_capacity(chapters.len());
-    for chapter in &chapters {
+    for chapter in chapters {
         let (seconds, cost_usd, kept, rejected) = if chapter.blocks.is_empty() {
             // Nothing a model said of a chapter with no text could be checked against it, so the call could only
             // cost.
@@ -116,21 +146,7 @@ pub fn extract_book(
         progress(&row);
         rows.push(row);
     }
-    Ok(BookLog {
-        book: BookRecord {
-            sha256: book.sha256.clone(),
-            title: book.title.clone(),
-            language: book.language.clone(),
-            backend: backend.name().to_owned(),
-            model: backend.model().to_owned(),
-            prompt_version: PROMPT_VERSION,
-            extracted_at: options.extracted_at.to_owned(),
-        },
-        chapters: rows,
-        documents: book.document_rows(&chapters),
-        entities: roster.entities(),
-        events: roster.events().to_vec(),
-    })
+    Ok(BookLog { book, chapters: rows, documents, entities: roster.entities(), events: roster.events().to_vec() })
 }
 
 /// Writes to `cache` what the checks of the chapter at entry `toc_entry` turned down, the first call's and then

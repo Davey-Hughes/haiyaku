@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
-use super::{in_snapshot, require_foreign_keys};
+use super::{collection::require_standalone, in_snapshot, require_foreign_keys};
 use crate::log::{
     BookLog, BookRecord, Chapter, Document, Entity, EntityKind, Event, EventBody, Name, Position, RelationKind, Sex,
 };
@@ -31,32 +31,53 @@ use crate::{Error, Result};
 /// - every chapter has a document;
 /// - every event is in a document the log lists, and that document is in the event's chapter.
 ///
+/// A physical file with a stored story, or a hash reserved as a story log key, is also refused.
+///
 /// [`Error::Sqlite`] when the schema refuses a row, as it does an event that names an entity the log does not
 /// list, and when `conn` is already inside a transaction.
 pub fn write_book(conn: &mut Connection, log: &BookLog) -> Result<()> {
     // The foreign keys are what refuses a dangling reference below and what takes an event's child rows
     // with it.
     require_foreign_keys(conn)?;
-    check_log(log)?;
+    check_standalone_log(log)?;
     // Immediate, so the write lock is taken before the stored log is read. A deferred transaction would
     // read first, and SQLite refuses at once to let a connection that has read wait for another writer:
     // the write would fail as busy where the caller's busy timeout should have waited. Dropping the
     // transaction on an error rolls it back.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    write_log(&tx, log)?;
+    write_standalone_in(&tx, log)?;
     tx.commit()?;
     Ok(())
 }
 
-/// The rules of [`write_book`] that need nothing from the database.
+/// The checks shared by standalone and story logs.
 pub(super) fn check_log(log: &BookLog) -> Result<()> {
     check_hash(&log.book.sha256)?;
     check_reading_order(&log.events)?;
+    for (expected, chapter) in (1u32..).zip(&log.chapters) {
+        if chapter.number != expected {
+            return Err(Error::Invalid(format!(
+                "chapter {expected} of the log has number {}, and the numbers must run 1, 2, 3… in reading order",
+                chapter.number
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The rules of [`write_book`] that need nothing from the database.
+pub(super) fn check_standalone_log(log: &BookLog) -> Result<()> {
+    check_log(log)?;
     check_layout(log)
 }
 
-/// [`write_book`] inside the transaction its caller holds. The caller has checked that the foreign keys are on and
-/// that `log` passes [`check_log`].
+/// Writes a checked standalone log in the caller's immediate transaction with foreign keys on.
+pub(super) fn write_standalone_in(conn: &Connection, log: &BookLog) -> Result<()> {
+    require_standalone(conn, &log.book.sha256)?;
+    write_log(conn, log)
+}
+
+/// Writes a checked log in the caller's immediate transaction with foreign keys on.
 pub(super) fn write_log(conn: &Connection, log: &BookLog) -> Result<()> {
     let book = &log.book;
     let sha256 = book.sha256.as_str();
@@ -69,14 +90,14 @@ pub(super) fn write_log(conn: &Connection, log: &BookLog) -> Result<()> {
 
     // The old rows, each table before the ones it references; a new book has none. Deleting an event takes
     // its child rows by cascade.
-    conn.execute("DELETE FROM haiyaku_link WHERE later_book = ?1 OR earlier_book = ?1", [sha256])?;
+    conn.execute("DELETE FROM main.haiyaku_link WHERE later_book = ?1 OR earlier_book = ?1", [sha256])?;
     for table in ["haiyaku_event", "haiyaku_document", "haiyaku_entity", "haiyaku_chapter"] {
-        conn.execute(&format!("DELETE FROM {table} WHERE book = ?1"), [sha256])?;
+        conn.execute(&format!("DELETE FROM main.{table} WHERE book = ?1"), [sha256])?;
     }
     // Updated in place, never deleted and inserted again: the rows of haiyaku_order_book that reference the
     // book would refuse the delete, and they are the book's place in its reading orders.
     conn.execute(
-        "INSERT INTO haiyaku_book (sha256, title, language, backend, model, prompt_version, extracted_at)
+        "INSERT INTO main.haiyaku_book (sha256, title, language, backend, model, prompt_version, extracted_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT (sha256) DO UPDATE SET
             title = excluded.title, language = excluded.language, backend = excluded.backend,
@@ -114,7 +135,7 @@ fn read_log(conn: &Connection, sha256: &str) -> Result<BookLog> {
     let book = conn
         .query_row(
             "SELECT sha256, title, language, backend, model, prompt_version, extracted_at
-             FROM haiyaku_book WHERE sha256 = ?1",
+             FROM main.haiyaku_book WHERE sha256 = ?1",
             [sha256],
             |row| {
                 Ok(BookRecord {
@@ -134,7 +155,7 @@ fn read_log(conn: &Connection, sha256: &str) -> Result<BookLog> {
     let chapters = conn
         .prepare(
             "SELECT number, toc_entry, title, seconds, cost_usd, kept, rejected
-             FROM haiyaku_chapter WHERE book = ?1 ORDER BY number",
+             FROM main.haiyaku_chapter WHERE book = ?1 ORDER BY number",
         )?
         .query_map([sha256], |row| {
             Ok(Chapter {
@@ -150,12 +171,12 @@ fn read_log(conn: &Connection, sha256: &str) -> Result<BookLog> {
         .collect::<rusqlite::Result<_>>()?;
 
     let documents = conn
-        .prepare("SELECT ordinal, path, chapter FROM haiyaku_document WHERE book = ?1 ORDER BY ordinal")?
+        .prepare("SELECT ordinal, path, chapter FROM main.haiyaku_document WHERE book = ?1 ORDER BY ordinal")?
         .query_map([sha256], |row| Ok(Document { ordinal: row.get(0)?, path: row.get(1)?, chapter: row.get(2)? }))?
         .collect::<rusqlite::Result<_>>()?;
 
     let mut entities = Vec::new();
-    let mut stmt = conn.prepare("SELECT id, kind FROM haiyaku_entity WHERE book = ?1 ORDER BY id")?;
+    let mut stmt = conn.prepare("SELECT id, kind FROM main.haiyaku_entity WHERE book = ?1 ORDER BY id")?;
     let mut rows = stmt.query([sha256])?;
     while let Some(row) = rows.next()? {
         let kind: String = row.get(1)?;
@@ -183,12 +204,12 @@ pub fn read_events(conn: &Connection, sha256: &str, up_to_chapter: Option<u32>) 
                 s.entity AS same_as_entity, s.other,
                 o.from_entity AS overturn_from, o.to_entity AS overturn_to, o.kind AS overturn_kind,
                 o.note AS overturn_note
-         FROM haiyaku_event e
-         LEFT JOIN haiyaku_name n ON n.book = e.book AND n.seq = e.seq
-         LEFT JOIN haiyaku_appearance a ON a.book = e.book AND a.seq = e.seq
-         LEFT JOIN haiyaku_relation r ON r.book = e.book AND r.seq = e.seq
-         LEFT JOIN haiyaku_same_as s ON s.book = e.book AND s.seq = e.seq
-         LEFT JOIN haiyaku_overturn o ON o.book = e.book AND o.seq = e.seq
+         FROM main.haiyaku_event e
+         LEFT JOIN main.haiyaku_name n ON n.book = e.book AND n.seq = e.seq
+         LEFT JOIN main.haiyaku_appearance a ON a.book = e.book AND a.seq = e.seq
+         LEFT JOIN main.haiyaku_relation r ON r.book = e.book AND r.seq = e.seq
+         LEFT JOIN main.haiyaku_same_as s ON s.book = e.book AND s.seq = e.seq
+         LEFT JOIN main.haiyaku_overturn o ON o.book = e.book AND o.seq = e.seq
          WHERE e.book = ?1 AND (?2 IS NULL OR e.chapter <= ?2)
          ORDER BY e.seq",
     )?;
@@ -260,14 +281,6 @@ fn check_reading_order(events: &[Event]) -> Result<()> {
 /// finished (see [`super::finished_chapters`]), and an event shows once its chapter is finished. A log where
 /// numbers, documents and events come apart would show a reader something from a chapter not yet read.
 fn check_layout(log: &BookLog) -> Result<()> {
-    for (expected, chapter) in (1u32..).zip(&log.chapters) {
-        if chapter.number != expected {
-            return Err(Error::Invalid(format!(
-                "chapter {expected} of the log has number {}, and the numbers must run 1, 2, 3… in reading order",
-                chapter.number
-            )));
-        }
-    }
     let last = log.chapters.last().map_or(0, |chapter| chapter.number);
 
     let by_ordinal: BTreeMap<u32, &Document> =
@@ -314,7 +327,7 @@ fn check_layout(log: &BookLog) -> Result<()> {
 
 fn insert_chapters(conn: &Connection, book: &str, chapters: &[Chapter]) -> Result<()> {
     let mut stmt = conn.prepare(
-        "INSERT INTO haiyaku_chapter (book, number, toc_entry, title, seconds, cost_usd, kept, rejected)
+        "INSERT INTO main.haiyaku_chapter (book, number, toc_entry, title, seconds, cost_usd, kept, rejected)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
     for c in chapters {
@@ -325,7 +338,7 @@ fn insert_chapters(conn: &Connection, book: &str, chapters: &[Chapter]) -> Resul
 
 fn insert_documents(conn: &Connection, book: &str, documents: &[Document]) -> Result<()> {
     let mut stmt =
-        conn.prepare("INSERT INTO haiyaku_document (book, ordinal, path, chapter) VALUES (?1, ?2, ?3, ?4)")?;
+        conn.prepare("INSERT INTO main.haiyaku_document (book, ordinal, path, chapter) VALUES (?1, ?2, ?3, ?4)")?;
     for d in documents {
         stmt.execute(params![book, d.ordinal, d.path, d.chapter])?;
     }
@@ -333,7 +346,7 @@ fn insert_documents(conn: &Connection, book: &str, documents: &[Document]) -> Re
 }
 
 fn insert_entities(conn: &Connection, book: &str, entities: &[Entity]) -> Result<()> {
-    let mut stmt = conn.prepare("INSERT INTO haiyaku_entity (book, id, kind) VALUES (?1, ?2, ?3)")?;
+    let mut stmt = conn.prepare("INSERT INTO main.haiyaku_entity (book, id, kind) VALUES (?1, ?2, ?3)")?;
     for e in entities {
         stmt.execute(params![book, e.id, e.kind.as_str()])?;
     }
@@ -343,21 +356,22 @@ fn insert_entities(conn: &Connection, book: &str, entities: &[Entity]) -> Result
 /// Each event's row, then the row of its body in the child table for its type.
 fn insert_events(conn: &Connection, book: &str, events: &[Event]) -> Result<()> {
     let mut event = conn.prepare(
-        "INSERT INTO haiyaku_event (book, seq, chapter, document, block, type, quote)
+        "INSERT INTO main.haiyaku_event (book, seq, chapter, document, block, type, quote)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
     let mut name = conn.prepare(
-        "INSERT INTO haiyaku_name (book, seq, entity, text, given, surname, title, title_sex)
+        "INSERT INTO main.haiyaku_name (book, seq, entity, text, given, surname, title, title_sex)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
-    let mut appearance = conn.prepare("INSERT INTO haiyaku_appearance (book, seq, entity) VALUES (?1, ?2, ?3)")?;
+    let mut appearance = conn.prepare("INSERT INTO main.haiyaku_appearance (book, seq, entity) VALUES (?1, ?2, ?3)")?;
     let mut relation = conn.prepare(
-        "INSERT INTO haiyaku_relation (book, seq, from_entity, to_entity, kind, note)
+        "INSERT INTO main.haiyaku_relation (book, seq, from_entity, to_entity, kind, note)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
-    let mut same_as = conn.prepare("INSERT INTO haiyaku_same_as (book, seq, entity, other) VALUES (?1, ?2, ?3, ?4)")?;
+    let mut same_as =
+        conn.prepare("INSERT INTO main.haiyaku_same_as (book, seq, entity, other) VALUES (?1, ?2, ?3, ?4)")?;
     let mut overturn = conn.prepare(
-        "INSERT INTO haiyaku_overturn (book, seq, from_entity, to_entity, kind, note)
+        "INSERT INTO main.haiyaku_overturn (book, seq, from_entity, to_entity, kind, note)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
 

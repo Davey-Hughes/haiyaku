@@ -1,11 +1,12 @@
 //! Series, their reading orders and the links between the books of an order, written to the database and
 //! read back; and how much of a book a reader at one of its documents has finished.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::book::{is_stored, unknown};
+use super::collection::{collection_document_cut, layout_for_log};
 use super::{in_snapshot, require_foreign_keys};
 use crate::fold::EntityKey;
 use crate::log::{BookLog, Position};
@@ -69,7 +70,8 @@ pub fn put_series(conn: &mut Connection, series: &Series) -> Result<u32> {
     // connection could store an order's links between the count and the write. Dropping the transaction on an
     // error rolls it back.
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let gone = tx.query_row("SELECT count(*) FROM haiyaku_link WHERE series = ?1", [&series.name], |row| row.get(0))?;
+    let gone =
+        tx.query_row("SELECT count(*) FROM main.haiyaku_link WHERE series = ?1", [&series.name], |row| row.get(0))?;
     write_series(&tx, series)?;
     tx.commit()?;
     Ok(gone)
@@ -99,8 +101,8 @@ pub(super) fn check_series(series: &Series) -> Result<()> {
 /// [`put_series`] inside the transaction its caller holds. The caller has checked that the foreign keys are on and
 /// that `series` passes [`check_series`].
 pub(super) fn write_series(conn: &Connection, series: &Series) -> Result<()> {
-    conn.execute("DELETE FROM haiyaku_series WHERE name = ?1", [&series.name])?;
-    conn.execute("INSERT INTO haiyaku_series (name, title) VALUES (?1, ?2)", [&series.name, &series.title])?;
+    conn.execute("DELETE FROM main.haiyaku_series WHERE name = ?1", [&series.name])?;
+    conn.execute("INSERT INTO main.haiyaku_series (name, title) VALUES (?1, ?2)", [&series.name, &series.title])?;
     insert_orders(conn, series)
 }
 
@@ -124,11 +126,11 @@ pub fn read_series(conn: &Connection, name: &str) -> Result<Series> {
 
 fn series_in_snapshot(conn: &Connection, name: &str) -> Result<Series> {
     let title = conn
-        .query_row("SELECT title FROM haiyaku_series WHERE name = ?1", [name], |row| row.get(0))
+        .query_row("SELECT title FROM main.haiyaku_series WHERE name = ?1", [name], |row| row.get(0))
         .optional()?
         .ok_or_else(|| Error::NotFound(format!("series {name}")))?;
     let orders: Vec<String> = conn
-        .prepare("SELECT name FROM haiyaku_order WHERE series = ?1 ORDER BY rank")?
+        .prepare("SELECT name FROM main.haiyaku_order WHERE series = ?1 ORDER BY rank")?
         .query_map([name], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let orders = orders.into_iter().map(|order| Ok(Order { books: books_in(conn, name, &order)?, name: order }));
@@ -167,8 +169,8 @@ fn holding_in_snapshot(conn: &Connection, book: &str) -> Result<Vec<Holding>> {
     }
     let mut stmt = conn.prepare(
         "SELECT o.series, o.name
-         FROM haiyaku_order o
-         WHERE EXISTS (SELECT 1 FROM haiyaku_order_book b
+         FROM main.haiyaku_order o
+         WHERE EXISTS (SELECT 1 FROM main.haiyaku_order_book b
                        WHERE b.series = o.series AND b.order_name = o.name AND b.book = ?1)
          ORDER BY o.series, o.rank",
     )?;
@@ -201,8 +203,8 @@ fn holding_in_snapshot(conn: &Connection, book: &str) -> Result<Vec<Holding>> {
 /// lists other books than `logs` are the logs of, or the same in another sequence; [`Error::Invalid`] when a
 /// link names a book none of `logs` is the log of, when two of the links are for the same later character, when a
 /// link's later book does not come after its earlier book in the order, which covers a book the order does not
-/// hold, and when a link's `at` names a document the later book does not have or one that is not in the link's
-/// `chapter`, when the later book has not introduced the later character by the end of that chapter, and when the
+/// hold, and when a link's `at` is outside its `chapter` (by document for a standalone book, by block for a
+/// story), when the later book has not introduced the later character by the end of that chapter, and when the
 /// earlier book never introduces the earlier one, which covers an entity its book does not have; [`Error::Sqlite`]
 /// when the schema refuses a row, and when `conn` is already inside a transaction.
 pub fn put_links(conn: &mut Connection, series: &str, order: &str, links: &[Link], logs: &[BookLog]) -> Result<()> {
@@ -276,10 +278,12 @@ pub(super) fn write_links(conn: &Connection, series: &str, order: &str, links: &
     require_order(conn, series, order)?;
     let books = books_in(conn, series, order)?;
     let place = |book: &str| books.iter().position(|listed| listed == book);
-    let mut chapter_of = conn.prepare("SELECT chapter FROM haiyaku_document WHERE book = ?1 AND ordinal = ?2")?;
+    let mut chapter_of = conn.prepare("SELECT chapter FROM main.haiyaku_document WHERE book = ?1 AND ordinal = ?2")?;
+    let has_layouts = conn.table_exists(Some("main"), "haiyaku_story")?;
+    let mut layouts = HashMap::new();
     let mut introduced = conn.prepare(
         "SELECT EXISTS (
-            SELECT 1 FROM haiyaku_event e JOIN haiyaku_name n ON n.book = e.book AND n.seq = e.seq
+            SELECT 1 FROM main.haiyaku_event e JOIN main.haiyaku_name n ON n.book = e.book AND n.seq = e.seq
             WHERE e.book = ?1 AND n.entity = ?2 AND e.type = 'introduced' AND (?3 IS NULL OR e.chapter <= ?3))",
     )?;
     for link in links {
@@ -296,7 +300,23 @@ pub(super) fn write_links(conn: &Connection, series: &str, order: &str, links: &
         // a lower one the two would be shown as one before the reader reaches the passage that says so.
         let held: Option<Option<u32>> =
             chapter_of.query_row(params![later.book, link.at.document], |row| row.get(0)).optional()?;
-        if held != Some(Some(link.chapter)) {
+        let story = if has_layouts && held == Some(None) {
+            let layout = match layouts.entry(later.book.as_str()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(layout_for_log(conn, &later.book)?),
+            };
+            layout.as_ref()
+        } else {
+            None
+        };
+        if let Some(story) = story {
+            if story.chapter_at(&link.at) != Some(link.chapter) {
+                return Err(Error::Invalid(format!(
+                    "the link of {} in story {:?} holds from document {} block {}, outside chapter {}",
+                    later.id, story.id, link.at.document, link.at.block, link.chapter
+                )));
+            }
+        } else if held != Some(Some(link.chapter)) {
             let found = match held {
                 None => "the book has no such document".to_owned(),
                 Some(None) => "that document is in no chapter".to_owned(),
@@ -324,7 +344,7 @@ pub(super) fn write_links(conn: &Connection, series: &str, order: &str, links: &
             )));
         }
     }
-    conn.execute("DELETE FROM haiyaku_link WHERE series = ?1 AND order_name = ?2", [series, order])?;
+    conn.execute("DELETE FROM main.haiyaku_link WHERE series = ?1 AND order_name = ?2", [series, order])?;
     insert_links(conn, series, order, links)
 }
 
@@ -353,8 +373,8 @@ fn links_in_snapshot(conn: &Connection, series: &str, order: &str) -> Result<Vec
     let mut stmt = conn.prepare(
         "SELECT l.later_book, l.later_entity, l.earlier_book, l.earlier_entity, l.method, l.quote,
                 l.chapter, l.document, l.block
-         FROM haiyaku_link l
-         LEFT JOIN haiyaku_order_book b
+         FROM main.haiyaku_link l
+         LEFT JOIN main.haiyaku_order_book b
             ON b.series = l.series AND b.order_name = l.order_name AND b.book = l.later_book
          WHERE l.series = ?1 AND l.order_name = ?2
          ORDER BY b.position, l.chapter, l.document, l.block, l.later_entity",
@@ -387,6 +407,9 @@ fn links_in_snapshot(conn: &Connection, series: &str, order: &str) -> Result<Vec
 /// their documents, each with a document, so this is also the number of the last chapter finished, and 0
 /// before the end of the first.
 ///
+/// For a collection, the whole nonempty document must belong to one story with the same cutoff throughout.
+/// Use [`super::story_at`] when the block of the tap is known.
+///
 /// The document and the chapters are read from one state of the database: for a book that another connection
 /// rewrites during the call, the count is the one of the log as it was or as it has become. Inside a
 /// transaction of the caller's, which stays open, that state is the transaction's. On a connection outside a
@@ -396,17 +419,22 @@ fn links_in_snapshot(conn: &Connection, series: &str, order: &str) -> Result<Vec
 /// # Errors
 ///
 /// [`Error::NotFound`] naming `document <path> in book <sha256>` when the book has no document at that path,
-/// or `book <sha256>` when the book is not stored at all; [`Error::Sqlite`] when the database cannot be read.
+/// or `book <sha256>` when the book is not stored at all. A missing, empty or ambiguous collection document
+/// also returns [`Error::NotFound`]. [`Error::Invalid`] for an inconsistent layout;
+/// [`Error::Sqlite`] when the database cannot be read.
 pub fn finished_chapters(conn: &Connection, book: &str, document: &str) -> Result<u32> {
     // One snapshot, because the document's place and the chapters that end before it are separate
     // statements: with the book rewritten between them, the place in the old log would be counted against
     // the chapters of the new one, and where those start earlier that counts a chapter the reader is still in.
-    in_snapshot(conn, |conn| finished_in_snapshot(conn, book, document))
+    in_snapshot(conn, |conn| document_cut_in_snapshot(conn, book, document).map(|(_, finished)| finished))
 }
 
-fn finished_in_snapshot(conn: &Connection, book: &str, document: &str) -> Result<u32> {
+pub(crate) fn document_cut_in_snapshot(conn: &Connection, book: &str, document: &str) -> Result<(String, u32)> {
+    if let Some(cut) = collection_document_cut(conn, book, document)? {
+        return Ok(cut);
+    }
     let ordinal: Option<u32> = conn
-        .query_row("SELECT ordinal FROM haiyaku_document WHERE book = ?1 AND path = ?2", [book, document], |row| {
+        .query_row("SELECT ordinal FROM main.haiyaku_document WHERE book = ?1 AND path = ?2", [book, document], |row| {
             row.get(0)
         })
         .optional()?;
@@ -419,22 +447,23 @@ fn finished_in_snapshot(conn: &Connection, book: &str, document: &str) -> Result
     };
     let finished = conn.query_row(
         "SELECT count(*)
-         FROM (SELECT max(ordinal) AS last FROM haiyaku_document
+         FROM (SELECT max(ordinal) AS last FROM main.haiyaku_document
                WHERE book = ?1 AND chapter IS NOT NULL GROUP BY chapter)
          WHERE last < ?2",
         params![book, ordinal],
         |row| row.get(0),
     )?;
-    Ok(finished)
+    Ok((book.into(), finished))
 }
 
 fn book_is_stored(conn: &Connection, sha256: &str) -> Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS (SELECT 1 FROM haiyaku_book WHERE sha256 = ?1)", [sha256], |row| row.get(0))?)
+    Ok(conn
+        .query_row("SELECT EXISTS (SELECT 1 FROM main.haiyaku_book WHERE sha256 = ?1)", [sha256], |row| row.get(0))?)
 }
 
 fn require_order(conn: &Connection, series: &str, order: &str) -> Result<()> {
     let stored: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM haiyaku_order WHERE series = ?1 AND name = ?2)",
+        "SELECT EXISTS (SELECT 1 FROM main.haiyaku_order WHERE series = ?1 AND name = ?2)",
         [series, order],
         |row| row.get(0),
     )?;
@@ -444,7 +473,7 @@ fn require_order(conn: &Connection, series: &str, order: &str) -> Result<()> {
 /// The books of the order, in reading order; none for an order that is not stored.
 fn books_in(conn: &Connection, series: &str, order: &str) -> Result<Vec<String>> {
     let books = conn
-        .prepare("SELECT book FROM haiyaku_order_book WHERE series = ?1 AND order_name = ?2 ORDER BY position")?
+        .prepare("SELECT book FROM main.haiyaku_order_book WHERE series = ?1 AND order_name = ?2 ORDER BY position")?
         .query_map([series, order], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(books)
@@ -452,9 +481,9 @@ fn books_in(conn: &Connection, series: &str, order: &str) -> Result<Vec<String>>
 
 /// The series' orders, ranked as listed, each with its books.
 fn insert_orders(conn: &Connection, series: &Series) -> Result<()> {
-    let mut order = conn.prepare("INSERT INTO haiyaku_order (series, name, rank) VALUES (?1, ?2, ?3)")?;
-    let mut book =
-        conn.prepare("INSERT INTO haiyaku_order_book (series, order_name, position, book) VALUES (?1, ?2, ?3, ?4)")?;
+    let mut order = conn.prepare("INSERT INTO main.haiyaku_order (series, name, rank) VALUES (?1, ?2, ?3)")?;
+    let mut book = conn
+        .prepare("INSERT INTO main.haiyaku_order_book (series, order_name, position, book) VALUES (?1, ?2, ?3, ?4)")?;
     for (rank, listed) in (0u32..).zip(&series.orders) {
         order.execute(params![series.name, listed.name, rank])?;
         for (position, sha256) in (0u32..).zip(&listed.books) {
@@ -470,7 +499,7 @@ fn insert_orders(conn: &Connection, series: &Series) -> Result<()> {
 
 fn insert_links(conn: &Connection, series: &str, order: &str, links: &[Link]) -> Result<()> {
     let mut stmt = conn.prepare(
-        "INSERT INTO haiyaku_link (series, order_name, later_book, later_entity, earlier_book, earlier_entity,
+        "INSERT INTO main.haiyaku_link (series, order_name, later_book, later_entity, earlier_book, earlier_entity,
                                    method, quote, chapter, document, block)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
     )?;

@@ -11,6 +11,9 @@
 //! at all takes the rest of the document as its inside. A parser that stops at the first error gives nothing
 //! for a chapter whose markup has one.
 
+#[cfg(feature = "collections")]
+use std::collections::{HashMap, hash_map::Entry};
+
 use super::{Block, BlockKind};
 
 /// One piece of markup, as [`tokens`] yields it.
@@ -206,12 +209,74 @@ const SKIPPED: [&str; 5] = ["head", "script", "style", "rt", "rp"];
 /// The blocks of one XHTML document, in document order. Never fails: markup it cannot follow costs structure,
 /// not text.
 pub fn blocks(xhtml: &str) -> Vec<Block> {
-    let mut walk = Walk::default();
-    for token in tokens(xhtml) {
-        walk.take(token);
+    Walk::default().read(xhtml).blocks
+}
+
+#[cfg(feature = "collections")]
+pub(super) fn indexed_blocks(xhtml: &str) -> (Vec<Block>, HashMap<String, Anchor>) {
+    let walk = Walk { anchors: Some(AnchorWalk::default()), ..Walk::default() }.read(xhtml);
+    (walk.blocks, walk.anchors.unwrap().found)
+}
+
+#[cfg(feature = "collections")]
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Anchor {
+    Start(u32),
+    MidText,
+    Duplicate,
+    Dangling,
+}
+
+#[cfg(feature = "collections")]
+#[derive(Default)]
+struct AnchorWalk {
+    found: HashMap<String, Anchor>,
+    /// Ids waiting for a nonempty block, with their byte offsets in the current text buffer.
+    pending: Vec<(String, usize)>,
+}
+
+#[cfg(feature = "collections")]
+impl AnchorWalk {
+    fn mark(&mut self, id: &str, offset: usize) {
+        match self.found.entry(id.to_owned()) {
+            Entry::Vacant(entry) => {
+                self.pending.push((id.to_owned(), offset));
+                entry.insert(Anchor::Dangling);
+            }
+            Entry::Occupied(mut entry) => {
+                entry.insert(Anchor::Duplicate);
+            }
+        }
     }
-    walk.end_block();
-    walk.blocks
+
+    fn end_block(&mut self, text: &str, block: usize) {
+        if self.pending.is_empty() {
+            return;
+        }
+        // Use the same visible characters as `tidy`. A marker after the final character, like one in an
+        // empty block, waits for the next nonempty block.
+        let mut chars = text.char_indices().filter(|(_, c)| *c != '\u{ad}' && !c.is_whitespace());
+        let first = chars.next().map(|(at, _)| at);
+        let last = chars.next_back().map(|(at, _)| at).or(first);
+        self.pending.retain_mut(|(id, offset)| {
+            let anchor = self.found.get_mut(id).unwrap();
+            if matches!(anchor, Anchor::Duplicate) {
+                return false;
+            }
+            if let Some((first, last)) = first.zip(last)
+                && *offset <= last
+            {
+                *anchor = if *offset <= first {
+                    Anchor::Start(u32::try_from(block).unwrap_or(u32::MAX))
+                } else {
+                    Anchor::MidText
+                };
+                return false;
+            }
+            *offset = 0;
+            true
+        });
+    }
 }
 
 /// The state of one walk over a document's tokens.
@@ -232,9 +297,19 @@ struct Walk {
     around_heading: usize,
     /// The element whose contents are being passed over.
     skipping: Option<&'static str>,
+    #[cfg(feature = "collections")]
+    anchors: Option<AnchorWalk>,
 }
 
 impl Walk {
+    fn read(mut self, xhtml: &str) -> Self {
+        for token in tokens(xhtml) {
+            self.take(token);
+        }
+        self.end_block();
+        self
+    }
+
     fn take(&mut self, token: Token) {
         if let Some(skipped) = self.skipping {
             if !ends_skip(skipped, &token) {
@@ -248,6 +323,8 @@ impl Walk {
         match token {
             Token::Open(tag) => {
                 self.tag(&tag.name, !tag.self_closing, false);
+                #[cfg(feature = "collections")]
+                self.mark_anchors(&tag);
                 if !tag.self_closing {
                     self.skipping = SKIPPED.into_iter().find(|skipped| *skipped == tag.name);
                 }
@@ -255,6 +332,23 @@ impl Walk {
             Token::Close(name) => self.tag(&name, false, true),
             Token::Text(text) if self.in_body => self.text.push_str(&text),
             Token::Text(_) => {}
+        }
+    }
+
+    #[cfg(feature = "collections")]
+    fn mark_anchors(&mut self, tag: &Tag) {
+        if !(self.in_body || matches!(tag.name.as_str(), "html" | "body")) || SKIPPED.contains(&tag.name.as_str()) {
+            return;
+        }
+        let Some(anchors) = &mut self.anchors else { return };
+        let id = tag.attribute("id").filter(|id| !id.is_empty());
+        if let Some(id) = id {
+            anchors.mark(id, self.text.len());
+        }
+        if tag.name == "a"
+            && let Some(name) = tag.attribute("name").filter(|name| !name.is_empty() && Some(*name) != id)
+        {
+            anchors.mark(name, self.text.len());
         }
     }
 
@@ -301,6 +395,10 @@ impl Walk {
     }
 
     fn end_block(&mut self) {
+        #[cfg(feature = "collections")]
+        if let Some(anchors) = &mut self.anchors {
+            anchors.end_block(&self.text, self.blocks.len());
+        }
         let text = tidy(&self.text);
         self.text.clear();
         if !text.is_empty() {

@@ -115,41 +115,8 @@ impl Book {
     /// archive cut short, and a file that is no EPUB this reader can follow are [`Error::Epub`], saying what is
     /// missing or where.
     pub fn open(path: &Path) -> Result<Book> {
-        let sha256 = sha256_file(path)?;
-        let mut archive = Archive::open(path)?;
-        let package_path = package_path(&archive.text(CONTAINER)?)?;
-        let package = Package::read(&archive.text(&package_path)?, &package_path);
-
-        let mut documents = Vec::new();
-        // The log keeps one row per path, and a caller names a document by its path: a document the spine
-        // lists twice is read where it first stands.
-        let mut seen = HashSet::new();
-        for idref in &package.spine {
-            let Some(item) = package.item(idref) else { continue };
-            if !archive.contains(&item.path) || !seen.insert(item.path.as_str()) {
-                continue;
-            }
-            let blocks = match content(&item.media_type) {
-                Content::Text => blocks(&archive.text(&item.path)?),
-                Content::Binary => Vec::new(),
-                Content::Other => archive.utf8(&item.path)?.map_or_else(Vec::new, |text| blocks(&text)),
-            };
-            documents.push(SpineDocument { path: item.path.clone(), blocks });
-        }
-        if documents.is_empty() {
-            return Err(Error::Epub(format!("the spine of {package_path} names no document in the archive")));
-        }
-
-        let toc = table_of_contents(&mut archive, &package, &package_path, &documents)?;
-
-        let stem = || path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-        Ok(Book {
-            sha256,
-            title: package.title.unwrap_or_else(stem),
-            language: package.language.unwrap_or_else(|| "und".into()),
-            documents,
-            toc,
-        })
+        let (book, _) = open(path, |text| (blocks(text), ()), |_, _, _, _| true, true)?;
+        Ok(book)
     }
 
     /// The chapters for table-of-contents entries `first` to `last`, both included and counted from 1. Entry
@@ -205,6 +172,61 @@ impl Book {
             })
             .collect()
     }
+}
+
+/// Read the spine once. The caller can collect extra data per document and inspect navigation tables until
+/// it accepts one. `Book` always uses the ordinary whole-document table, chosen independently.
+pub(super) fn open<T>(
+    path: &Path,
+    mut read_blocks: impl FnMut(&str) -> (Vec<Block>, T),
+    mut inspect_navigation: impl FnMut(&[SpineDocument], &[T], &str, Vec<RawNavEntry>) -> bool,
+    require_toc: bool,
+) -> Result<(Book, Vec<T>)> {
+    let sha256 = sha256_file(path)?;
+    let mut archive = Archive::open(path)?;
+    let package_path = package_path(&archive.text(CONTAINER)?)?;
+    let package = Package::read(&archive.text(&package_path)?, &package_path);
+
+    let mut documents = Vec::new();
+    let mut document_data = Vec::new();
+    // The log keeps one row per path, and a caller names a document by its path: a document the spine
+    // lists twice is read where it first stands.
+    let mut seen = HashSet::new();
+    for idref in &package.spine {
+        let Some(item) = package.item(idref) else { continue };
+        if !archive.contains(&item.path) || !seen.insert(item.path.as_str()) {
+            continue;
+        }
+        let text = match content(&item.media_type) {
+            Content::Text => Some(archive.text(&item.path)?),
+            Content::Binary => None,
+            Content::Other => archive.utf8(&item.path)?,
+        };
+        let (blocks, data) = read_blocks(text.as_deref().unwrap_or_default());
+        documents.push(SpineDocument { path: item.path.clone(), blocks });
+        document_data.push(data);
+    }
+    if documents.is_empty() {
+        return Err(Error::Epub(format!("the spine of {package_path} names no document in the archive")));
+    }
+
+    let toc = match table_of_contents(&mut archive, &package, &package_path, &documents, |source, entries| {
+        inspect_navigation(&documents, &document_data, source, entries)
+    }) {
+        Ok(toc) => toc,
+        Err(Error::Epub(_)) if !require_toc => Vec::new(),
+        Err(error) => return Err(error),
+    };
+
+    let stem = || path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let book = Book {
+        sha256,
+        title: package.title.unwrap_or_else(stem),
+        language: package.language.unwrap_or_else(|| "und".into()),
+        documents,
+        toc,
+    };
+    Ok((book, document_data))
 }
 
 impl ChapterText {
@@ -395,14 +417,14 @@ impl Package {
     }
 }
 
-/// The entries of the first of the package's tables of contents that keeps one. The order of the tables is a
-/// preference: a table missing from the archive, or one that names no document of the spine, leaves the next,
-/// and the book is refused only when none is left.
+/// Choose the first table that names a spine document for `Book`, and let the index inspect tables in
+/// the same order until it accepts one. A parsed table with no usable links can still explain a bad outline.
 fn table_of_contents(
     archive: &mut Archive,
     package: &Package,
     package_path: &str,
     documents: &[SpineDocument],
+    mut inspect: impl FnMut(&str, Vec<RawNavEntry>) -> bool,
 ) -> Result<Vec<TocEntry>> {
     let tables = package.tables_of_contents();
     if tables.is_empty() {
@@ -411,6 +433,8 @@ fn table_of_contents(
         )));
     }
     let mut failed = Vec::new();
+    let mut toc = Vec::new();
+    let mut accepted = false;
     for (item, kind) in tables {
         let markup = match archive.text(&item.path) {
             Ok(markup) => markup,
@@ -424,19 +448,38 @@ fn table_of_contents(
             TocKind::Ncx => ncx_entries(&markup),
             TocKind::Nav => nav_entries(&markup),
         };
-        let toc = kept_entries(entries, &item.path, documents);
-        if !toc.is_empty() {
-            return Ok(toc);
+        if toc.is_empty() {
+            toc = kept_entries(&entries, &item.path, documents);
+            if toc.is_empty() {
+                failed.push(format!("{} names none", item.path));
+            }
         }
-        failed.push(format!("{} names none", item.path));
+        if !accepted {
+            accepted = inspect(&item.path, entries);
+        }
+        if accepted && !toc.is_empty() {
+            break;
+        }
     }
-    Err(Error::Epub(format!("no table of contents names a document of the spine ({})", failed.join("; "))))
+    if toc.is_empty() {
+        return Err(Error::Epub(format!("no table of contents names a document of the spine ({})", failed.join("; "))));
+    }
+    Ok(toc)
+}
+
+/// An entry before its target is resolved relative to the navigation document.
+pub(super) struct RawNavEntry {
+    pub(super) label: String,
+    pub(super) target: Option<String>,
+    #[cfg_attr(not(feature = "collections"), allow(dead_code))]
+    pub(super) parent: Option<usize>,
 }
 
 /// Each entry of an NCX's navMap, in the order written, nested ones included: its label and its target as
 /// written. Page and navigation lists are no part of it.
-fn ncx_entries(ncx: &str) -> Vec<(String, String)> {
+fn ncx_entries(ncx: &str) -> Vec<RawNavEntry> {
     let mut entries = Vec::new();
+    let mut points = Vec::new();
     let (mut in_map, mut in_text) = (false, false);
     let mut label = String::new();
     // A navPoint may have a label in each of several languages, which joined would be no one's label: the
@@ -445,22 +488,35 @@ fn ncx_entries(ncx: &str) -> Vec<(String, String)> {
     for token in tokens(ncx) {
         match token {
             Token::Open(tag) => match tag.name.as_str() {
-                "navmap" => in_map = !tag.self_closing,
+                "navmap" => {
+                    in_map = !tag.self_closing;
+                    points.clear();
+                }
                 // A navPoint's label comes before its content, and before any navPoint nested in it.
                 "navpoint" => {
                     label.clear();
                     labelled = false;
+                    if in_map && !tag.self_closing {
+                        points.push(None);
+                    }
                 }
                 "text" => in_text = !tag.self_closing && !labelled,
                 "content" if in_map => {
                     if let Some(src) = tag.attribute("src") {
-                        entries.push((tidy(&label), src.to_owned()));
+                        let parent = points.iter().rev().skip(1).find_map(|point| *point);
+                        if let Some(point) = points.last_mut() {
+                            point.get_or_insert(entries.len());
+                        }
+                        entries.push(RawNavEntry { label: tidy(&label), target: Some(src.to_owned()), parent });
                     }
                 }
                 _ => {}
             },
             Token::Close(name) => match name.as_str() {
                 "navmap" => in_map = false,
+                "navpoint" if in_map => {
+                    points.pop();
+                }
                 "text" => in_text = false,
                 "navlabel" => labelled = !label.trim().is_empty(),
                 _ => {}
@@ -472,16 +528,18 @@ fn ncx_entries(ncx: &str) -> Vec<(String, String)> {
     entries
 }
 
-/// Each link of a navigation document's `toc` nav, in the order written, nested ones included: its label and
-/// its target as written. Landmarks and page lists are no part of it.
-fn nav_entries(nav: &str) -> Vec<(String, String)> {
+/// Links and unlinked headings of a navigation document's `toc` nav, in the order written.
+/// Landmarks and page lists are no part of it.
+fn nav_entries(nav: &str) -> Vec<RawNavEntry> {
     let mut entries = Vec::new();
+    let mut items = Vec::new();
     let mut in_toc = false;
-    // The target of the link being read, and its label so far.
-    let mut link: Option<(String, String)> = None;
-    let mut end_link = |link: &mut Option<(String, String)>| {
-        if let Some((target, label)) = link.take() {
-            entries.push((tidy(&label), target));
+    let mut reading: Option<RawNavEntry> = None;
+    let mut heading_spans = 0;
+    let finish_label = |reading: &mut Option<RawNavEntry>, entries: &mut Vec<RawNavEntry>| {
+        if let Some(mut entry) = reading.take() {
+            entry.label = tidy(&entry.label);
+            entries.push(entry);
         }
     };
     for token in tokens(nav) {
@@ -489,29 +547,60 @@ fn nav_entries(nav: &str) -> Vec<(String, String)> {
             Token::Open(tag) if tag.name == "nav" => {
                 in_toc = !tag.self_closing
                     && tag.attribute("type").is_some_and(|types| types.split_whitespace().any(|t| t == "toc"));
+                items.clear();
+            }
+            Token::Open(tag) if tag.name == "li" && in_toc && !tag.self_closing => items.push(None),
+            Token::Close(name) if name == "li" && in_toc => {
+                items.pop();
             }
             Token::Open(tag) if tag.name == "a" && in_toc => {
                 // A link left unclosed ends where the next one starts.
-                end_link(&mut link);
-                if !tag.self_closing {
-                    link = tag.attribute("href").map(|href| (href.to_owned(), String::new()));
+                finish_label(&mut reading, &mut entries);
+                heading_spans = 0;
+                if !tag.self_closing
+                    && let Some(href) = tag.attribute("href")
+                {
+                    let parent = items.iter().rev().skip(1).find_map(|item| *item);
+                    if let Some(item) = items.last_mut() {
+                        item.get_or_insert(entries.len());
+                    }
+                    reading = Some(RawNavEntry { label: String::new(), target: Some(href.to_owned()), parent });
+                }
+            }
+            Token::Open(tag) if tag.name == "span" && in_toc && !tag.self_closing => {
+                if heading_spans > 0 {
+                    heading_spans += 1;
+                } else if reading.is_none() && items.last() == Some(&None) {
+                    let parent = items.iter().rev().skip(1).find_map(|item| *item);
+                    *items.last_mut().unwrap() = Some(entries.len());
+                    reading = Some(RawNavEntry { label: String::new(), target: None, parent });
+                    heading_spans = 1;
+                }
+            }
+            Token::Close(name) if name == "span" && heading_spans > 0 => {
+                heading_spans -= 1;
+                if heading_spans == 0 {
+                    finish_label(&mut reading, &mut entries);
                 }
             }
             Token::Close(name) if name == "a" || name == "nav" => {
-                end_link(&mut link);
+                if heading_spans == 0 || name == "nav" {
+                    finish_label(&mut reading, &mut entries);
+                    heading_spans = 0;
+                }
                 if name == "nav" {
                     in_toc = false;
                 }
             }
             Token::Text(text) => {
-                if let Some((_, label)) = &mut link {
-                    label.push_str(&text);
+                if let Some(entry) = &mut reading {
+                    entry.label.push_str(&text);
                 }
             }
             Token::Open(_) | Token::Close(_) => {}
         }
     }
-    end_link(&mut link);
+    finish_label(&mut reading, &mut entries);
     entries
 }
 
@@ -520,13 +609,13 @@ fn nav_entries(nav: &str) -> Vec<(String, String)> {
 /// keeps the earlier entries. An entry left out points into a document a kept entry already starts, as a
 /// section of a chapter does, or out of order, as a contents page at the end of the spine listed first does;
 /// keeping such an entry would cost every later chapter it stands in front of.
-fn kept_entries(entries: Vec<(String, String)>, toc_path: &str, documents: &[SpineDocument]) -> Vec<TocEntry> {
+fn kept_entries(entries: &[RawNavEntry], toc_path: &str, documents: &[SpineDocument]) -> Vec<TocEntry> {
     let in_spine: Vec<TocEntry> = entries
-        .into_iter()
-        .filter_map(|(label, target)| {
-            let path = target_path(toc_path, &target)?;
+        .iter()
+        .filter_map(|entry| {
+            let path = target_path(toc_path, entry.target.as_deref()?)?;
             let (document, _) = (0..).zip(documents).find(|(_, spine)| spine.path == path)?;
-            Some(TocEntry { label, document })
+            Some(TocEntry { label: entry.label.clone(), document })
         })
         .collect();
     // The length of the longest rising run that starts at each entry, read from the last entry back.
@@ -559,7 +648,7 @@ fn kept_entries(entries: Vec<(String, String)>, toc_path: &str, documents: &[Spi
 /// The archive path a table-of-contents target written in the file at the archive path `toc_path` names. A
 /// target that is empty or a fragment alone points into that file itself, as a navigation document in the spine
 /// links to its own sections.
-fn target_path(toc_path: &str, target: &str) -> Option<String> {
+pub(super) fn target_path(toc_path: &str, target: &str) -> Option<String> {
     if target.split('#').next().is_some_and(str::is_empty) {
         Some(toc_path.to_owned())
     } else {
@@ -593,7 +682,7 @@ fn resolve(base: &str, href: &str) -> Option<String> {
 
 /// `text` with each `%` and two hex digits made the byte they name; `None` for a `%` without two hex digits
 /// after it, or for bytes that are not UTF-8.
-fn percent_decoded(text: &str) -> Option<String> {
+pub(super) fn percent_decoded(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let digit = |at: usize| bytes.get(at).and_then(|byte| char::from(*byte).to_digit(16));
     let mut decoded = Vec::with_capacity(bytes.len());

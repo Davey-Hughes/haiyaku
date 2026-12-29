@@ -3,6 +3,7 @@
 //! links, to another database.
 
 mod book;
+mod collection;
 mod migrate;
 mod series;
 mod sidecar;
@@ -10,12 +11,23 @@ mod sidecar;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 
 pub use book::{read_book, read_events, write_book};
-pub use migrate::{SCHEMA_VERSION, migrate, schema_version};
+pub(crate) use collection::story_in_snapshot;
+#[cfg(all(feature = "collections", feature = "extract"))]
+pub(crate) use collection::write_selected_story;
+#[cfg(feature = "collections")]
+pub(crate) use collection::{BLOCK_VERSION, has_book, read_block_version, read_spine, read_story_titles};
+pub use collection::{
+    SpineLayout, StoryAt, StoryLayout, Tap, read_layout, require_standalone, story_at, story_key, write_story,
+};
+pub use migrate::{SCHEMA_VERSION, migrate, migrated_copy, schema_version};
+pub(crate) use series::document_cut_in_snapshot;
 pub use series::{
     Holding, Link, LinkMethod, Order, Series, finished_chapters, put_links, put_series, read_links, read_series,
     series_holding,
 };
-pub use sidecar::{export_book, export_series, import_book, import_series, sha256_file};
+pub use sidecar::{
+    export_book, export_collection, export_series, import_book, import_collection, import_series, sha256_file,
+};
 // Extraction's reply cache spells its keys and replaces its files with these, so the crate has one way to do
 // each. Behind the feature, as the cache is: without it nothing outside the sidecar uses them.
 #[cfg(feature = "extract")]
@@ -93,7 +105,7 @@ pub(crate) fn in_snapshot<T>(conn: &Connection, read: impl FnOnce(&Connection) -
 /// Refuses a connection with `PRAGMA foreign_keys` off. A write checks this first when it leaves a dangling
 /// reference for the schema to refuse, or old rows for a cascade to take: with the foreign keys off it would
 /// store something broken without an error.
-fn require_foreign_keys(conn: &Connection) -> Result<()> {
+pub(crate) fn require_foreign_keys(conn: &Connection) -> Result<()> {
     if conn.pragma_query_value(None, "foreign_keys", |row| row.get::<_, bool>(0))? {
         Ok(())
     } else {

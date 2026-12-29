@@ -3,9 +3,13 @@
 //! [`Block`]s, the text of its headings and paragraphs, which [`blocks`] reads out of its XHTML.
 
 mod epub;
+#[cfg(feature = "collections")]
+mod index;
 mod xhtml;
 
 pub use epub::{Book, ChapterText, PlacedBlock, SpineDocument, TocEntry};
+#[cfg(feature = "collections")]
+pub use index::{IndexedBook, NavEntry};
 pub use xhtml::blocks;
 
 /// One heading or paragraph of a document, the unit a [`Position`](crate::log::Position) counts in.

@@ -3,8 +3,11 @@
 // Each test binary compiles this module for itself and uses only some of it.
 #![allow(dead_code)]
 
+#[cfg(feature = "collections")]
+pub mod collection;
 #[cfg(feature = "extract")]
 pub mod epub;
+pub mod stories;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -174,6 +177,7 @@ pub fn keeper_with_appearance() -> BookLog {
 
 /// The tables of version 1 of the schema, as a database made before version 2 has them.
 const VERSION_ONE: &str = include_str!("../../src/store/schema/001_initial.sql");
+pub const VERSION_TWO: &str = include_str!("../../src/store/schema/002_overturned.sql");
 
 /// Makes `conn`'s main database one that a haiyaku at schema version 1 made and stored `log` in. The rows go
 /// in by hand: `write_book` reads the stored log back first, through tables such a database does not have.

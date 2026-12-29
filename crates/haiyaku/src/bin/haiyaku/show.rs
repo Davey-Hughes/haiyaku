@@ -1,4 +1,4 @@
-//! `haiyaku show`: the cast an extracted book has after a chapter, alone or with `--series` after the books
+//! `haiyaku show`: the cast an extracted book or story has after a chapter, alone or with `--series` after the logs
 //! before it in a reading order of its series, drawn as text, or with `--html` as a page that steps through it
 //! chapter by chapter.
 
@@ -10,17 +10,20 @@ use haiyaku::Error;
 use haiyaku::fold::{Cast, ChapterRef, EntityKey};
 use haiyaku::fold_series;
 use haiyaku::log::BookLog;
-use haiyaku::store::{Link, read_book, read_links, sha256_file};
+use haiyaku::store::{Link, read_book, read_layout, read_links, sha256_file};
 use rusqlite::Connection;
 
 use crate::paths::{self, Env};
-use crate::series::{self, SeriesFile};
+use crate::series::{self, BookSource, SeriesFile};
 use crate::{Failure, open_existing_database, say, view};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// The book, an EPUB that has been extracted
+    /// The EPUB that has been extracted
     book: PathBuf,
+    /// The id of an extracted story in a collection EPUB
+    #[arg(long, value_name = "ID")]
+    story: Option<String>,
     /// The cast after this chapter, 0 for none read yet; by default after the last chapter extracted. Chapters
     /// count from the first entry extracted, not from the table of contents: after extract --chapters 5-9,
     /// chapter 1 is entry 5. With --series, a chapter of this book, read after every book before it. With --html,
@@ -46,32 +49,35 @@ pub struct Args {
 /// order of `--series`, from the database at `db`, by default the one `env` points to; or, with `--html`, writes
 /// the page of every chapter's cast to the file it names.
 pub fn run(args: &Args, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> {
-    // A book is stored under the hash of its file, so the file, not its name, says which book it is.
-    let sha256 = sha256_file(&args.book).map_err(|error| Failure(format!("{}: {error}", args.book.display())))?;
+    // The EPUB hash identifies the file; the stable id identifies a story inside it.
+    let mut source = BookSource { path: args.book.clone(), story: args.story.clone(), file_hash: String::new() };
+    source.file_hash = sha256_file(&source.path).map_err(|error| Failure(format!("{source}: {error}")))?;
+    let key = source.key()?;
     let file = args.series.as_deref().map(series::read).transpose()?;
     let database = match db {
         Some(path) => path.to_owned(),
         None => paths::database(env)?,
     };
-    let not_extracted =
-        || Failure(format!("{} has not been extracted into {}", args.book.display(), database.display()));
+    let not_extracted = || Failure(format!("{source} has not been extracted into {}", database.display()));
     let Some(mut conn) = open_existing_database(&database)? else { return Err(not_extracted()) };
-    // The books in reading order, the one shown last, and the links between them.
+    // The selection, logs and links must describe the same database snapshot.
+    let tx = conn.transaction().map_err(haiyaku::Error::from)?;
+    source.check(&read_layout(&tx, &source.file_hash)?)?;
     let (logs, links) = match &file {
-        Some(file) => in_series(&mut conn, file, args.order.as_deref(), &sha256, &args.book)?,
-        None => match read_book(&conn, &sha256) {
+        Some(file) => in_series(&tx, file, args.order.as_deref(), &key, &source)?,
+        None => match read_book(&tx, &key) {
             Ok(log) => (vec![log], Vec::new()),
             Err(Error::NotFound(_)) => return Err(not_extracted()),
             Err(error) => return Err(error.into()),
         },
     };
+    drop(tx);
     let Some(shown) = logs.last() else { return Err(not_extracted()) };
     let last = shown.chapters.last().map_or(0, |chapter| chapter.number);
     let at = args.at.unwrap_or(last);
     if at > last {
         return Err(Failure(format!(
-            "--at {at} is past the last chapter extracted from {}: --at takes 0-{last}",
-            args.book.display()
+            "--at {at} is past the last chapter extracted from {source}: --at takes 0-{last}"
         )));
     }
     match (&args.html, &file) {
@@ -82,20 +88,14 @@ pub fn run(args: &Args, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> 
 }
 
 /// The logs of the books of the reading order `order` of the series `file` names, or of its first order, up to
-/// and including the book `sha256`, whose path is `book`, and the order's links, all read from one state of the
-/// database.
+/// and including the log `key` for `source`, and the order's links, all read in the caller's transaction.
 fn in_series(
-    conn: &mut Connection,
+    conn: &Connection,
     file: &SeriesFile,
     order: Option<&str>,
-    sha256: &str,
-    book: &Path,
+    key: &str,
+    source: &BookSource,
 ) -> Result<(Vec<BookLog>, Vec<Link>), Failure> {
-    // One read transaction: each read on its own sees what was committed just before it, and a book extracted again
-    // between the logs and the links would have the old log's links folded into the new log's characters. Dropped
-    // at the end, it rolls back, which for a transaction that wrote nothing only ends it.
-    let tx = conn.transaction().map_err(haiyaku::Error::from)?;
-    let conn = &*tx;
     let stored = series::stored(conn, file)?;
     let order = match order {
         Some(name) => series::order(file, &stored, name)?,
@@ -104,13 +104,12 @@ fn in_series(
             .first()
             .ok_or_else(|| Failure(format!("{}: series {} has no reading order", file.path.display(), stored.name)))?,
     };
-    let Some(place) = order.books.iter().position(|listed| listed == sha256) else {
+    let Some(place) = order.books.iter().position(|listed| listed == key) else {
         return Err(Failure(format!(
-            "{}: order {:?} of series {} does not hold {}",
+            "{}: order {:?} of series {} does not hold {source}",
             file.path.display(),
             order.name,
-            stored.name,
-            book.display()
+            stored.name
         )));
     };
     let logs =
@@ -125,9 +124,9 @@ fn write_page(page: &Path, text: &str) -> Result<(), Failure> {
 
 /// How `show` writes a chapter: `ch <n>` in the book shown, `<title> ch <n>` in another.
 struct Chapters<'a> {
-    /// The hash of the book shown.
+    /// The log key of the book or story shown.
     shown: &'a str,
-    /// Each book's title, by its hash.
+    /// Each book or story's title, by log key.
     titles: HashMap<&'a str, &'a str>,
 }
 

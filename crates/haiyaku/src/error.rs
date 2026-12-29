@@ -31,8 +31,8 @@ pub enum Error {
     /// `series` was stored again after it was read, and lists other books or the same in another sequence, so what
     /// was made over it may skip a book or come before one it should follow.
     OrderReplaced { series: String, order: String },
-    // Epub and Model are built only by code behind the `extract` feature, and are variants with every set
-    // of features: an enum whose shape depends on features breaks a caller's `match`.
+    // The EPUB reader and model backends are feature-gated, but an enum whose shape depends on features
+    // breaks a caller's `match`.
     /// A file cannot be read as an EPUB; the string says what is wrong with it, and where.
     Epub(String),
     /// A model backend failed, timed out, or answered with something that is not the JSON asked for; the

@@ -1,18 +1,22 @@
 //! A book's log as values in memory: the record of the book, its chapters, documents and entities, and its
 //! events in reading order. [`crate::store`] writes a log to the database and reads it back.
 
-/// Everything stored about one extracted book.
+/// The log of an extracted standalone book or one story in a collection.
+///
+/// A story log uses its derived log key; its physical file and block ranges
+/// are stored separately by [`crate::store::write_story`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BookLog {
     pub book: BookRecord,
-    /// In reading order, numbered 1, 2, 3…, each with at least one document.
+    /// In reading order, numbered 1, 2, 3… locally. Each standalone chapter has at least one document.
     pub chapters: Vec<Chapter>,
     /// Taken by `ordinal`, the chapters of those that have one never go back, and each is one of `chapters`.
+    /// A story has the original spine ordinals and leaves document chapters unset.
     pub documents: Vec<Document>,
     /// Every entity an event names.
     pub entities: Vec<Entity>,
     /// In reading order: `seq` runs 1, 2, 3… and the chapters never go back. Each is in one of `documents`,
-    /// and in that document's chapter.
+    /// and in its chapter's document (standalone) or stored block range (story).
     ///
     /// [`crate::store::write_book`] refuses a log that breaks one of these rules, here or on `chapters` and
     /// `documents`: they are what lets a reader's document stand for the chapters they have finished.
@@ -22,7 +26,8 @@ pub struct BookLog {
 /// What a book is and how its log was made.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BookRecord {
-    /// The SHA-256 of the EPUB file, in lowercase hex: what identifies the book everywhere.
+    /// Log key in lowercase hex: the EPUB's SHA-256 for a standalone book, or
+    /// [`crate::store::story_key`] for one story in a collection.
     pub sha256: String,
     pub title: String,
     pub language: String,
@@ -56,7 +61,7 @@ pub struct Document {
     /// Spine order, from 0.
     pub ordinal: u32,
     pub path: String,
-    /// `None` for a document outside every chosen chapter: front matter, back matter.
+    /// `None` for a standalone document outside every chosen chapter or any document in a story log.
     pub chapter: Option<u32>,
 }
 

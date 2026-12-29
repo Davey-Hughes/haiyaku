@@ -9,19 +9,20 @@
 //!
 //! [books]
 //! iliad = "The Iliad.epub"
-//! odyssey = "The Odyssey.epub"
+//! odyssey = { path = "Homer.epub", story = "odyssey" }
 //!
 //! [[order]]
 //! name = "composition"
 //! books = ["iliad", "odyssey"]
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use haiyaku::Error;
-use haiyaku::store::{Order, Series, put_series, read_series, sha256_file};
+use haiyaku::store::{Order, Series, StoryLayout, put_series, read_layout, read_series, sha256_file, story_key};
 use rusqlite::Connection;
 use toml::{Table, Value};
 
@@ -30,8 +31,8 @@ use crate::{Failure, open_existing_database_to_write, say};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// The series file: a TOML file with the series' name and title, its books as [books] label = "path" with
-    /// each path from the file's folder, and each reading order as [[order]] with its name and its books' labels
+    /// The TOML series file: [books] maps labels to paths or { path = "...", story = "ID" }.
+    /// Paths are relative to the file's folder. Each [[order]] names a reading order and lists its book labels.
     file: PathBuf,
 }
 
@@ -40,10 +41,49 @@ pub struct Args {
 pub struct SeriesFile {
     /// The file's path as given, which every message about the file starts with.
     pub path: PathBuf,
-    /// The series the file names, each book by the hash of its EPUB.
+    /// The series the file names, each book or story by its log key.
     pub series: Series,
-    /// The path of each book an order holds, by its hash, for the messages that name a book.
-    pub books: HashMap<String, PathBuf>,
+    /// The source of each log an order holds, by log key.
+    pub books: HashMap<String, BookSource>,
+}
+
+/// A physical EPUB and, for a collection, the stable id of one story in it.
+#[derive(Debug)]
+pub struct BookSource {
+    pub path: PathBuf,
+    pub story: Option<String>,
+    pub file_hash: String,
+}
+
+impl BookSource {
+    pub fn key(&self) -> Result<String, Failure> {
+        match &self.story {
+            Some(id) => story_key(&self.file_hash, id).map_err(|error| Failure(format!("{self}: {error}"))),
+            None => Ok(self.file_hash.clone()),
+        }
+    }
+
+    pub fn check(&self, layout: &[StoryLayout]) -> Result<(), Failure> {
+        match &self.story {
+            Some(id) if !layout.iter().any(|story| story.id == *id) => {
+                Err(Failure(format!("{self} has not been extracted")))
+            }
+            None if !layout.is_empty() => Err(Failure(format!(
+                "{self} is a collection: select a story with --story ID or {{ path = \"...\", story = \"ID\" }} in [books]"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl fmt::Display for BookSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}", self.path.display())?;
+        if let Some(id) = &self.story {
+            write!(formatter, " story {id:?}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Stores the series the file `args.file` names in the database at `db`, by default the one `env` points to,
@@ -56,6 +96,7 @@ pub fn run(args: &Args, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> 
         None => paths::database(env)?,
     };
     let Some(mut conn) = open_existing_database_to_write(&database)? else { return Err(no_database(&file, &database)) };
+    check_members(&conn, &file)?;
     // Storing the series again would drop every link of its orders, which still hold: they were made over the same
     // books, and a book whose log has changed since has lost its links already.
     match read_series(&conn, &file.series.name) {
@@ -68,7 +109,7 @@ pub fn run(args: &Args, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> 
     let gone = put_series(&mut conn, &file.series).map_err(|error| {
         // The one book put_series refuses as not stored, it names by its hash; the owner knows it by its path.
         let not_stored = match &error {
-            Error::NotFound(what) => file.books.iter().find(|(sha256, _)| *what == format!("book {sha256}")),
+            Error::NotFound(what) => file.books.iter().find(|(key, _)| *what == format!("book {key}")),
             _ => None,
         };
         match not_stored {
@@ -91,7 +132,7 @@ pub fn run(args: &Args, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> 
 /// has been extracted into it, the first the file's orders hold among them.
 fn no_database(file: &SeriesFile, database: &Path) -> Failure {
     let first = file.series.orders.iter().flat_map(|order| &order.books).next();
-    match first.and_then(|sha256| file.books.get(sha256)) {
+    match first.and_then(|key| file.books.get(key)) {
         Some(book) => not_extracted(book, database),
         None => Failure(format!(
             "{}: series {} has no book, and {} holds no haiyaku database to store it in",
@@ -103,8 +144,23 @@ fn no_database(file: &SeriesFile, database: &Path) -> Failure {
 }
 
 /// Why a series that holds the book at `book` cannot be stored in `database`.
-fn not_extracted(book: &Path, database: &Path) -> Failure {
-    Failure(format!("{} has not been extracted into {}", book.display(), database.display()))
+fn not_extracted(book: &BookSource, database: &Path) -> Failure {
+    Failure(format!("{book} has not been extracted into {}", database.display()))
+}
+
+fn check_members(conn: &Connection, file: &SeriesFile) -> Result<(), Failure> {
+    let mut layouts = HashMap::new();
+    let mut checked = HashSet::new();
+    for key in file.series.orders.iter().flat_map(|order| &order.books) {
+        if checked.insert(key) {
+            let source = &file.books[key];
+            if !layouts.contains_key(&source.file_hash) {
+                layouts.insert(&source.file_hash, read_layout(conn, &source.file_hash)?);
+            }
+            source.check(&layouts[&source.file_hash])?;
+        }
+    }
+    Ok(())
 }
 
 /// The series as the database holds it, refused unless it holds it with the file's title and the file's orders,
@@ -112,6 +168,7 @@ fn not_extracted(book: &Path, database: &Path) -> Failure {
 /// books or orders would have a command link, export or show books the file does not name, in orders it does not
 /// give, and one stored with another title would have export write that title into the sidecar.
 pub fn stored(conn: &Connection, file: &SeriesFile) -> Result<Series, Failure> {
+    check_members(conn, file)?;
     match read_series(conn, &file.series.name) {
         Ok(series) if series.title == file.series.title && series.orders == file.series.orders => Ok(series),
         Ok(series) => {
@@ -161,23 +218,39 @@ pub fn read(path: &Path) -> Result<SeriesFile, Failure> {
     let layout = layout(&top).map_err(failure)?;
     // A path is the file's folder's, so the file names the same books from any working directory.
     let folder = path.parent().unwrap_or(Path::new(""));
-    let mut hashes: HashMap<&str, String> = HashMap::new();
+    let mut hashes = HashMap::<PathBuf, String>::new();
+    let mut keys = HashMap::<&str, String>::new();
     let mut books = HashMap::new();
     let mut orders = Vec::new();
     for (name, labels) in layout.orders {
         let mut order = Order { name: name.to_owned(), books: Vec::new() };
+        let mut listed = HashSet::new();
         for label in labels {
-            let sha256 = match hashes.get(label) {
-                Some(sha256) => sha256.clone(),
+            let key = match keys.get(label) {
+                Some(key) => key.clone(),
                 None => {
-                    let book = folder.join(layout.books[label]);
-                    let sha256 = sha256_file(&book).map_err(|error| failure(format!("{}: {error}", book.display())))?;
-                    hashes.insert(label, sha256.clone());
-                    books.insert(sha256.clone(), book);
-                    sha256
+                    let (path, story) = layout.books[label];
+                    let path = folder.join(path);
+                    let mut source = BookSource { path, story: story.map(str::to_owned), file_hash: String::new() };
+                    source.file_hash = match hashes.get(&source.path) {
+                        Some(hash) => hash.clone(),
+                        None => {
+                            let hash =
+                                sha256_file(&source.path).map_err(|error| failure(format!("{source}: {error}")))?;
+                            hashes.insert(source.path.clone(), hash.clone());
+                            hash
+                        }
+                    };
+                    let key = source.key().map_err(|error| failure(error.0))?;
+                    keys.insert(label, key.clone());
+                    books.entry(key.clone()).or_insert(source);
+                    key
                 }
             };
-            order.books.push(sha256);
+            if !listed.insert(key.clone()) {
+                return Err(failure(format!("order {name:?} lists {} twice", books[&key])));
+            }
+            order.books.push(key);
         }
         orders.push(order);
     }
@@ -189,8 +262,8 @@ pub fn read(path: &Path) -> Result<SeriesFile, Failure> {
 struct Layout<'a> {
     name: &'a str,
     title: &'a str,
-    /// Each book's path as written, by its label.
-    books: HashMap<&'a str, &'a str>,
+    /// Each book's path and optional story id as written, by its label.
+    books: HashMap<&'a str, (&'a str, Option<&'a str>)>,
     /// Each order's name and its books' labels, every label one of `books`.
     orders: Vec<(&'a str, Vec<&'a str>)>,
 }
@@ -207,14 +280,20 @@ fn layout(top: &Table) -> Result<Layout<'_>, String> {
     let title = string(top, "title", "")?;
     let books = field(top, "books", "")?;
     let Value::Table(labelled) = books else {
-        return Err(wrong("", "books", "a table of labels and paths, written [books]", books));
+        return Err(wrong("", "books", "a table of labelled book sources, written [books]", books));
     };
     let mut books = HashMap::new();
-    for (label, path) in labelled {
-        let Value::String(path) = path else {
-            return Err(wrong("[books] ", label, "a string, the path of the book", path));
+    for (label, source) in labelled {
+        let (path, story) = match source {
+            Value::String(path) => (path.as_str(), None),
+            Value::Table(table) => {
+                let place = format!("[books] {label:?}: ");
+                only(table, &["path", "story"], &place)?;
+                (string(table, "path", &place)?, Some(string(table, "story", &place)?))
+            }
+            _ => return Err(wrong("[books] ", label, "a path string or a table with path and story", source)),
         };
-        books.insert(label.as_str(), path.as_str());
+        books.insert(label.as_str(), (path, story));
     }
     let listed = field(top, "order", "")?;
     let Value::Array(listed) = listed else {

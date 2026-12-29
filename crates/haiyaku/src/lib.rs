@@ -4,9 +4,11 @@
 //! of its own: every function that reads or writes one takes the caller's [`rusqlite::Connection`], and its
 //! tables, all named `haiyaku_...`, live beside the caller's own.
 
-#[cfg(feature = "extract")]
+#[cfg(any(feature = "extract", feature = "collections"))]
 pub mod book;
 pub mod cast;
+#[cfg(feature = "collections")]
+pub mod collections;
 mod error;
 #[cfg(feature = "extract")]
 pub mod extract;
@@ -20,6 +22,7 @@ pub mod lookup;
 pub mod store;
 mod words;
 
-pub use cast::{Scope, cast_at, fold_series};
+pub use cast::{Scope, cast_at, cast_at_block, fold_series};
 pub use error::{Error, Result};
 pub use lookup::{Mention, NamePart, characters_named};
+pub use store::{StoryAt, Tap, story_at};

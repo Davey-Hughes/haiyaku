@@ -4,12 +4,16 @@
 
 pub(crate) mod cache;
 mod check;
+#[cfg(feature = "collections")]
+mod collection;
 mod prompt;
 mod roster;
 mod run;
 mod text;
 
 pub use check::{Outcome, Rejected, check, check_reveals, reveal_schema, schema};
+#[cfg(feature = "collections")]
+pub use collection::{BatchOptions, Progress, extract_selection};
 pub use prompt::{PROMPT_VERSION, SYSTEM, prompt, reveal_prompt};
 pub use roster::Roster;
 pub use run::{Options, extract_book};

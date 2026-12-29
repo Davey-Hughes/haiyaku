@@ -917,6 +917,59 @@ fn show_writes_nothing_into_a_database_without_haiyaku_tables() {
 }
 
 #[test]
+fn show_and_export_read_legacy_libraries_without_migrating_the_source() {
+    let sandbox = Sandbox::new();
+    let mut log = common::keeper_with_appearance();
+    log.book.sha256 = sandbox.sha256();
+    let series_file = sandbox.series_file(
+        "name = 'coast'\ntitle = 'Coast'\n[books]\nkeeper = '../keeper.epub'\n[[order]]\nname = 'published'\nbooks = ['keeper']\n",
+    );
+    for version in [2, 1] {
+        let db = sandbox.path(&format!("legacy-{version}.db"));
+        let conn = Connection::open(&db).unwrap();
+        common::version_one(&conn, &log);
+        if version == 2 {
+            conn.execute_batch(common::VERSION_TWO).unwrap();
+            conn.execute_batch("UPDATE main.haiyaku_schema SET version = 2").unwrap();
+        }
+        conn.execute_batch("INSERT INTO haiyaku_series VALUES ('coast', 'Coast')").unwrap();
+        conn.execute_batch("INSERT INTO haiyaku_order VALUES ('coast', 'published', 0)").unwrap();
+        conn.execute("INSERT INTO haiyaku_order_book VALUES ('coast', 'published', 0, ?1)", [&log.book.sha256])
+            .unwrap();
+        drop(conn);
+
+        let original = fs::read(&db).unwrap();
+        let mut permissions = fs::metadata(&db).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&db, permissions).unwrap();
+        let run = |args: &[&str]| sandbox.command().arg("--db").arg(&db).args(args).output().unwrap();
+        let shown = status(&run(&["show", &sandbox.book]), 0);
+        assert!(shown.contains("Ada Marsh"), "{shown}");
+        assert_eq!(status(&run(&["show", &sandbox.book, "--series", &series_file]), 0), shown);
+        for (input, sidecar) in [(&sandbox.book, "keeper.haiyaku.db"), (&series_file, "series/coast.series.haiyaku.db")]
+        {
+            status(&run(&["export", input]), 0);
+            let exported = Connection::open(sandbox.path(sidecar)).unwrap();
+            assert_eq!(read_book(&exported, &log.book.sha256).unwrap(), log);
+        }
+        assert_eq!(fs::read(&db).unwrap(), original, "source at schema version {version} was changed");
+    }
+}
+
+#[test]
+fn show_and_export_reject_a_library_with_a_newer_schema() {
+    let sandbox = Sandbox::new();
+    sandbox.store(common::keeper_with_appearance());
+    sandbox.database().execute_batch("UPDATE main.haiyaku_schema SET version = 999").unwrap();
+    for command in ["show", "export"] {
+        let output = sandbox.run(&[command, &sandbox.book]);
+        status(&output, 1);
+        assert!(text(&output.stderr).contains("version 999"), "{}", text(&output.stderr));
+    }
+    assert!(!sandbox.path("keeper.haiyaku.db").exists());
+}
+
+#[test]
 fn show_missing_book_is_named() {
     let sandbox = Sandbox::new();
     let output = sandbox.run(&["show", "no-such-book.epub"]);

@@ -17,13 +17,91 @@ OpenAI-compatible server and recorded replies) and extraction itself: two
 checked model calls a chapter, the program's own ids for the characters,
 and a reply cache that lets a run resume.
 
-The `haiyaku` binary (the `cli` feature, on by default) has five
+The `collections` feature also enables the EPUB reader without extraction
+or the CLI. `book::IndexedBook` keeps nested NCX or EPUB 3 navigation and
+resolves fragment links to spine and block positions. The outline includes
+unlinked headings and prefers the first table with a resolvable boundary.
+If none resolves, the first outline is still available for manual review
+and its broken links can be diagnosed. Ordinary extraction still reads
+chapters as whole documents.
+
+`collections::Editor` proposes an editable draft using the EPUB's
+navigation, or text headings when sparse or broken navigation cannot identify
+divisions, including a lone `Volume I` or `Part I` without children. It
+exposes the original outline and numbered text blocks
+alongside suggested stories, chapters, exclusions and review issues.
+Clear play divisions use scenes where available and acts where there
+are no scenes. An act and a proposed scene chapter at the same position
+share one boundary. Unresolved or backwards scene links stay visible for
+review, as do ambiguous groupings and material before the first story or
+before scenes. This inspection is local and works without extraction or
+the CLI.
+
+Rust callers can edit the draft by stable entry id and recheck it against
+the open EPUB. The check reports resolved ranges, gaps, issues, chapter
+sizes and two calls per eligible chapter. Select one reviewed story or
+all non-excluded stories to get an immutable snapshot for extraction.
+Pending stories with known, disjoint extents do not block a single-story
+selection. Excluded material cannot be absorbed into a neighbouring chapter.
+If clipping a story leaves an excluded chapter without an end, stories
+that could cover the exclusion must wait for an explicit range; earlier,
+disjoint stories can still be selected.
+
+An unfinished or reviewed collection draft can be saved as editable TOML
+and resumed against the same EPUB, entirely in memory. Reopening keeps
+ids, decisions and prior explanations; validation recomputes current
+issues from the saved boundaries without repeating detection.
+
+Schema version 3 stores completed stories under separate log keys, with
+their original block ranges on a shared per-file spine. Rust callers can
+write and read layouts without EPUB, extraction or CLI features. A write
+rechecks the stored ranges in its transaction, so disjoint stories can be
+added without letting a stale selection overlap a completed one. Replacing a
+log keeps its chapter boundaries and only drops its links if the log changes.
+Collection sidecars carry every completed story and its block ranges.
+Series sidecars carry just the ordered members, the layouts needed for
+those stories and each order's links. Imports commit together, keep
+unrelated stories and reject conflicts with completed layouts. Storage
+and sidecar APIs work without EPUB, extraction or CLI features and still
+accept older book and series sidecars.
+
+Reader lookups can resolve a tap by physical EPUB hash, spine path, block
+and block numbering version. `story_at` identifies the stored story and
+finished chapter count; `cast_at_block` folds that story and any earlier
+members of the selected reading order in one snapshot. Gaps and
+unextracted stories have no cast. Document-only collection lookups work
+only when every block has the same story and cutoff. Casts and the shared
+log and series operations use the library in SQLite's `main` schema, even
+if the caller has same-named temporary tables or views.
+
+Rust callers can preflight a checked selection against all completed
+ranges with `collections` alone. Collection extraction sends only the
+reviewed chapter blocks, keeps their physical evidence coordinates, starts
+each story with an empty roster and keeps replies and rejections under that
+story's log key. The full draft is rechecked in each story's write transaction.
+Without replacement, a story another writer just completed is skipped if its
+boundaries and titles still match; the batch continues with the next story.
+Failed batches leave completed stories committed; a rerun skips those logs
+unless replacing and can reuse cached replies for unfinished stories.
+
+The `haiyaku` binary (the `cli` feature, on by default) has six
 commands. `extract` lists a book's table of contents, or extracts a range
 of its entries into the database, by default
-`$XDG_DATA_HOME/haiyaku/haiyaku.db`. `show` prints the cast an extracted
-book has after a chapter; with `--html` it writes a page that steps
-through the cast chapter by chapter, for checking a run. The other three,
-`series`, `link` and `export`, are linking's, below.
+`$XDG_DATA_HOME/haiyaku/haiyaku.db`. With a reviewed `--collection` draft,
+`--story ID` extracts one story and `--all-stories` extracts every
+non-excluded story. It reports preflight skips before backend setup and
+each committed story before starting the next.
+`show` prints the cast an extracted book or `--story ID` has after a
+chapter; with `--html` it writes a page that steps through the cast
+chapter by chapter, for checking a run. A collection EPUB requires the
+story id. `collection` uses
+the public editor to write a new TOML draft, check a saved draft without
+changing it, or list the numbered blocks in a spine document. It prints
+the draft's ranges, gaps, diagnostics, chapter sizes and call estimate
+without opening a database or calling a model. The check retains the
+sparse-navigation explanation during review and groups possible overlaps by
+the unresolved story that causes them. The other three, `series`, `link` and
+`export`, are linking's, below.
 
 The last of plan 2's three acceptance runs on Sorcerer's Stone in English
 and Korean, after two rounds of fixes, passes every check but one: the two
@@ -59,11 +137,19 @@ listing them all; until a call links, each later name that brings a
 candidate not asked about yet gets a call of its own. After the model
 chooses none, `link` can make one extra call when a later chapter adds a
 usable quote and no ordinary call is due (O21). `export` writes the
-sidecar of a book, or of a series, which carries its books' logs with the
-series and its links, so nothing has to be imported before it.
+sidecar of a book, collection or series. `show` and `export` read libraries
+without migrating the source, including read-only version 2 libraries.
+Export identifies EPUBs by their
+physical hash. A series sidecar carries its member logs with the series
+and its links, so nothing has to be imported before it.
 `show --series` prints the cast of a book read after the books before it
 in a reading order, with the characters a link joins shown as one, and its
 page steps through the order up to that book.
+Series files can name a collection member with a relative EPUB path and
+its story id. Stories from the same file or different files can have
+their own places in each reading order. Links to a collection story
+are checked at the evidence block and take effect after its story-local
+chapter. `show` without a series shows just the selected story.
 
 Its acceptance run linked Sorcerer's Stone, Chamber of Secrets and Goblet
 of Fire in English and Korean, for 21.77 USD. The first run linked

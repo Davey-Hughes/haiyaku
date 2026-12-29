@@ -1,20 +1,27 @@
-//! `haiyaku extract`: a book's table of contents, or a range of its entries extracted into the database.
+//! `haiyaku extract`: list a book's contents, or extract its chapters or reviewed stories.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use clap::ArgGroup;
 use haiyaku::Error;
 use haiyaku::book::Book;
-use haiyaku::extract::{Options, extract_book};
-use haiyaku::llm::{Settings, backend};
+use haiyaku::collections::{Choice, Editor};
+use haiyaku::extract::{BatchOptions, Options, Progress, extract_book, extract_selection};
+use haiyaku::llm::{Backend, Settings, backend};
 use haiyaku::log::Chapter;
-use haiyaku::store::{read_book, write_book};
+use haiyaku::store::{read_book, require_standalone, write_book};
 use rusqlite::Connection;
 
 use crate::paths::{self, Env};
 use crate::{Failure, clock, open_database, say, tell};
 
 #[derive(Debug, clap::Args)]
+#[command(
+    group(ArgGroup::new("extraction_mode").args(["chapters", "collection"])),
+    group(ArgGroup::new("collection_selection").args(["story", "all_stories"]))
+)]
 pub struct Args {
     /// The book, an EPUB
     book: PathBuf,
@@ -22,11 +29,20 @@ pub struct Args {
     /// this option numbers them. A run replaces the book's stored log, which takes --replace when there is one
     #[arg(long, value_name = "A-B", value_parser = entries)]
     chapters: Option<Entries>,
+    /// A reviewed collection draft for this EPUB
+    #[arg(long, value_name = "FILE", requires = "collection_selection")]
+    collection: Option<PathBuf>,
+    /// Extract one story by its stable id from the draft
+    #[arg(long, value_name = "ID", requires = "collection")]
+    story: Option<String>,
+    /// Extract every non-excluded story in the draft
+    #[arg(long, requires = "collection")]
+    all_stories: bool,
     /// The model: claude (Sonnet), claude:MODEL, ollama:MODEL, openai:BASE_URL#MODEL, or replay:DIR for the
     /// replies recorded in DIR. A replay hands out its replies in the order of the calls, so a rerun that finds
     /// chapters in the cache gives the first chapter it calls for the first reply, not the one recorded for
     /// that chapter: rerun a replay with --no-cache
-    #[arg(long, value_name = "SPEC", default_value = "claude", requires = "chapters")]
+    #[arg(long, value_name = "SPEC", default_value = "claude", requires = "extraction_mode")]
     backend: String,
     /// How long one call to the model may take
     #[arg(
@@ -34,16 +50,15 @@ pub struct Args {
         value_name = "SECONDS",
         default_value_t = 600,
         value_parser = clap::value_parser!(u64).range(1..),
-        requires = "chapters"
+        requires = "extraction_mode"
     )]
     timeout: u64,
     /// Keep no cache: no reply is read from it or kept in it, so every chapter calls the model, and no rejected
     /// items are written to it
-    #[arg(long, requires = "chapters")]
+    #[arg(long, requires = "extraction_mode")]
     no_cache: bool,
-    /// Extract a book the database already holds: the run replaces its stored log, and drops the book's series
-    /// links, which name the old log's characters
-    #[arg(long, requires = "chapters")]
+    /// Re-extract stored logs, dropping their series links when the logs change
+    #[arg(long, requires = "extraction_mode")]
     replace: bool,
 }
 
@@ -61,23 +76,23 @@ fn entries(text: &str) -> Result<Entries, String> {
     Ok(Entries { first: number(first)?, last: number(last)? })
 }
 
-/// Lists `args.book`'s table of contents, or, with `--chapters`, extracts those entries into the database at
-/// `db`, by default the one `env` points to.
+/// Lists the table of contents or extracts the requested entries or stories into `db`.
 pub fn run(args: &Args, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> {
+    if let Some(path) = &args.collection {
+        return run_collection(args, path, db, env);
+    }
     // The library's error says what is wrong with the file, not which file it is.
     let book = Book::open(&args.book).map_err(|error| Failure(format!("{}: {error}", args.book.display())))?;
     let Some(Entries { first, last }) = args.chapters else { return list(&book) };
     // Before anything is built or written, so that a range the book does not have costs nothing and leaves
     // nothing behind.
     book.chapters(first, last)?;
-    let database = match db {
-        Some(path) => path.to_owned(),
-        None => paths::database(env)?,
-    };
-    let cache = if args.no_cache { None } else { Some(paths::cache(env)?) };
+    let database = database_path(db, env)?;
+    let cache = cache_path(args, env)?;
     // Opened, and the book looked for, before the backend is built: a database that cannot be written, or
     // that holds the book already, fails the run before a call is paid for.
     let mut conn = open_database(&database)?;
+    require_standalone(&conn, &book.sha256)?;
     if !args.replace && holds(&conn, &book.sha256)? {
         return Err(Failure(format!(
             "{} already holds {}: run with --replace to replace its stored log",
@@ -85,12 +100,7 @@ pub fn run(args: &Args, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> 
             args.book.display()
         )));
     }
-    let settings = Settings {
-        timeout: Duration::from_secs(args.timeout),
-        ollama_host: env("OLLAMA_HOST").map(|host| host.to_string_lossy().into_owned()),
-        ..Settings::default()
-    };
-    let backend = backend(&args.backend, &settings)?;
+    let backend = extraction_backend(args, env)?;
     let extracted_at = clock::now();
     let options = Options { first, last, cache: cache.as_deref(), extracted_at: &extracted_at };
     // A progress line that cannot be written does not stop a run whose chapters are paid for: the first such
@@ -105,6 +115,72 @@ pub fn run(args: &Args, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> 
     write_book(&mut conn, &log)?;
     say(&totals(&log.chapters))?;
     unsaid.map_or(Ok(()), Err)
+}
+
+fn run_collection(args: &Args, path: &Path, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> {
+    let editor = Editor::open(&args.book).map_err(|error| Failure(format!("{}: {error}", args.book.display())))?;
+    let at_draft = |error: &dyn std::fmt::Display| Failure(format!("{}: {error}", path.display()));
+    let text = fs::read_to_string(path).map_err(|error| at_draft(&error))?;
+    let draft = editor.resume(&text).map_err(|error| at_draft(&error))?;
+    let choice = args.story.clone().map_or(Choice::All, Choice::One);
+    let selection = editor.select(&draft, choice).map_err(|error| at_draft(&error))?;
+    let mut conn = open_database(&database_path(db, env)?)?;
+    let report = selection.preflight(&conn, args.replace)?;
+    if !report.conflicts.is_empty() {
+        for conflict in report.conflicts {
+            tell(&format!("Story {}: {}", conflict.id, conflict.reason))?;
+        }
+        return Err(Failure(format!("{}: collection conflicts with the library", path.display())));
+    }
+    for id in report.unselected_title_changes {
+        tell(&format!("Pending title changes for {id}; stored titles kept"))?;
+    }
+    for id in &report.skipped {
+        tell(&story_progress(Progress::Skipped { id }))?;
+    }
+    if report.ready.is_empty() {
+        return Ok(());
+    }
+    let cache = cache_path(args, env)?;
+    let backend = extraction_backend(args, env)?;
+    let extracted_at = clock::now();
+    let options = BatchOptions { cache: cache.as_deref(), extracted_at: &extracted_at, replace: args.replace };
+    let mut unsaid = None;
+    extract_selection(&mut conn, &selection, backend.as_ref(), &options, &mut |event| {
+        // The library rechecks for skips, including stories another writer just completed.
+        if matches!(&event, Progress::Skipped { id } if report.skipped.iter().any(|reported| reported == id)) {
+            return;
+        }
+        if unsaid.is_none() {
+            unsaid = tell(&story_progress(event)).err();
+        }
+    })?;
+    unsaid.map_or(Ok(()), Err)
+}
+
+fn story_progress(event: Progress<'_>) -> String {
+    match event {
+        Progress::Chapter { id, chapter } => format!("{id}: {}", progress(chapter)),
+        Progress::Completed { id } => format!("Completed {id}"),
+        Progress::Skipped { id } => format!("Skipped {id}: already extracted"),
+    }
+}
+
+fn database_path(db: Option<&Path>, env: Env<'_>) -> Result<PathBuf, Failure> {
+    db.map_or_else(|| paths::database(env), |path| Ok(path.to_owned()))
+}
+
+fn cache_path(args: &Args, env: Env<'_>) -> Result<Option<PathBuf>, Failure> {
+    if args.no_cache { Ok(None) } else { paths::cache(env).map(Some) }
+}
+
+fn extraction_backend(args: &Args, env: Env<'_>) -> Result<Box<dyn Backend>, Failure> {
+    let settings = Settings {
+        timeout: Duration::from_secs(args.timeout),
+        ollama_host: env("OLLAMA_HOST").map(|host| host.to_string_lossy().into_owned()),
+        ..Settings::default()
+    };
+    Ok(backend(&args.backend, &settings)?)
 }
 
 /// Whether the database holds a log of the book whose file hashes to `sha256`.

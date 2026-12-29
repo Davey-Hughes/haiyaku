@@ -6,7 +6,9 @@ use rusqlite::Connection;
 
 use crate::fold::{Cast, Folder};
 use crate::log::{BookLog, Event};
-use crate::store::{Link, finished_chapters, in_snapshot, read_events, read_links, read_series};
+use crate::store::{
+    Link, Tap, document_cut_in_snapshot, in_snapshot, read_events, read_links, read_series, story_in_snapshot,
+};
 use crate::{Error, Result};
 
 /// How much the cast at a position takes in.
@@ -20,8 +22,10 @@ pub enum Scope {
 }
 
 /// The characters a reader at `document` of `book` has met and what is known of them: the fold of the
-/// chapters of `book` the reader has finished (see [`finished_chapters`]) and, in a series, of every book
+/// chapters of `book` the reader has finished (see [`crate::store::finished_chapters`]) and, in a series, of every book
 /// before it in the order, each to its end.
+///
+/// A collection document must have the same story and cutoff at every block; otherwise use [`cast_at_block`].
 ///
 /// A link joins its two characters once the reader has finished the chapter it holds from, so one found in
 /// the chapter the reader is still in does not show.
@@ -34,20 +38,36 @@ pub enum Scope {
 ///
 /// # Errors
 ///
-/// [`Error::NotFound`] when the book is not stored, when it has no such document, when the series or the
-/// order is not stored, and when the order does not hold the book; [`Error::Invalid`] and [`Error::Sqlite`] as
-/// [`read_events`] and [`read_links`] return them.
+/// [`Error::NotFound`] when the book is not stored, when it has no such document or the collection document
+/// has no uniform cutoff, when the series or order is not stored, or when the order does not hold the book.
+/// [`Error::Invalid`] for an inconsistent layout or as [`read_events`] and [`read_links`] return it;
+/// [`Error::Sqlite`] if the database cannot be read.
 pub fn cast_at(conn: &Connection, book: &str, document: &str, scope: &Scope) -> Result<Cast> {
     // One snapshot, because the cut-off and the events it is applied to are separate statements: with a
     // book rewritten between them, the old log's count of finished chapters would cut the new log's
     // events, and where the new chapters start later that shows chapters the reader has not read.
-    in_snapshot(conn, |conn| cast_in_snapshot(conn, book, document, scope))
+    in_snapshot(conn, |conn| {
+        let (key, finished) = document_cut_in_snapshot(conn, book, document)?;
+        cast_in_snapshot(conn, &key, finished, scope)
+    })
 }
 
-fn cast_in_snapshot(conn: &Connection, book: &str, document: &str, scope: &Scope) -> Result<Cast> {
-    // First, because it is what refuses a book that is not stored: such a book has no events, and would
-    // otherwise fold to a cast with nobody in it.
-    let finished = finished_chapters(conn, book, document)?;
+/// Resolves an exact collection tap and folds its cast in the same database snapshot.
+///
+/// Uncovered blocks return `Ok(None)`. In the first chapter of a stored story, the cast has no local
+/// facts; a series scope can still include the stories or books earlier in its order.
+///
+/// # Errors
+///
+/// See [`crate::store::story_at`] for position errors and [`cast_at`] for series and fold errors.
+pub fn cast_at_block(conn: &Connection, tap: &Tap<'_>, scope: &Scope) -> Result<Option<Cast>> {
+    in_snapshot(conn, |conn| {
+        let Some(story) = story_in_snapshot(conn, tap)? else { return Ok(None) };
+        cast_in_snapshot(conn, &story.key, story.finished, scope).map(Some)
+    })
+}
+
+fn cast_in_snapshot(conn: &Connection, book: &str, finished: u32, scope: &Scope) -> Result<Cast> {
     let mut folder = Folder::new();
     match scope {
         Scope::Book => fold_in(&mut folder, conn, book, Some(finished), &[])?,

@@ -3,12 +3,13 @@
 //! after the books before it in a reading order of its series, or writes a page that steps through it chapter by
 //! chapter; its `series` stores the series a series file names; its `link` links the characters of each reading
 //! order of that series across its books with a model; and its `export` writes the sidecar of a book, or of a
-//! series with its books and links.
+//! series with its books and links. Its `collection` prepares and checks a draft for an EPUB with several stories.
 //!
 //! The paths, the environment and every line of output are the binary's: the library reads no environment
 //! variable and prints nothing.
 
 mod clock;
+mod collection;
 mod export;
 mod extract;
 mod link;
@@ -25,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use haiyaku::store::{SCHEMA_VERSION, migrate, migrated_copy, schema_version};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 
 /// Spoiler-safe character events from books.
@@ -40,6 +42,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Prepare or check an EPUB collection draft, or list blocks in a spine document
+    Collection(collection::Args),
     /// List a book's table of contents, or extract a range of its entries into the database
     Extract(extract::Args),
     /// Print the characters of an extracted book and how they relate, as a reader knows them after a chapter, or
@@ -58,6 +62,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let outcome = match &cli.command {
+        Command::Collection(args) => collection::run(args),
         Command::Extract(args) => extract::run(args, cli.db.as_deref(), &env),
         Command::Show(args) => show::run(args, cli.db.as_deref(), &env),
         Command::Series(args) => series::run(args, cli.db.as_deref(), &env),
@@ -142,46 +147,49 @@ fn try_write(conn: &Connection) -> rusqlite::Result<()> {
     transaction.rollback()
 }
 
-/// The database at `path`, set up as every command sets it up, or `None` when there is no file there or
-/// no haiyaku tables in it. For a command that only reads: opening a database that is not there would leave
-/// an empty one behind, and its directory with it.
+/// A read-only library, or `None` when the file or haiyaku tables are absent.
 fn open_existing_database(path: &Path) -> Result<Option<Connection>, Failure> {
-    existing(path)?.map(set_up).transpose()
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Some(conn) = existing(path, flags)? else { return Ok(None) };
+    let Some(version) = schema_version(&conn)? else { return Ok(None) };
+    if version > SCHEMA_VERSION {
+        return Err(haiyaku::Error::SchemaTooNew { found: version, supported: SCHEMA_VERSION }.into());
+    }
+    // Ordinary logs and reading orders at schema 2 already have the columns these commands read.
+    if version < 2 {
+        return Ok(Some(migrated_copy(&conn)?));
+    }
+    Ok(Some(conn))
 }
 
 /// [`open_existing_database`] for a command that stores what it makes from the books the database holds already,
 /// as `series` and `link` do: a database that is not there holds none, and making it would leave an empty one
 /// behind. The database is shown to take a write, as [`open_database`] shows it.
 fn open_existing_database_to_write(path: &Path) -> Result<Option<Connection>, Failure> {
-    let Some(conn) = existing(path)? else { return Ok(None) };
+    let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_CREATE;
+    let Some(conn) = existing(path, flags)? else { return Ok(None) };
+    if schema_version(&conn)?.is_none() {
+        return Ok(None);
+    }
     writable(&conn, path)?;
     set_up(conn).map(Some)
 }
 
-/// The database at `path` as it is, not yet set up, or `None` when there is no file there or no haiyaku tables
-/// in it.
-fn existing(path: &Path) -> Result<Option<Connection>, Failure> {
+/// The file at `path`, without creating it or setting up its schema, or `None` when it is missing.
+fn existing(path: &Path, flags: OpenFlags) -> Result<Option<Connection>, Failure> {
     if !path.try_exists().map_err(|error| Failure(format!("{}: {error}", path.display())))? {
         return Ok(None);
     }
     // Without CREATE, a file removed since the check above is an error rather than made again empty.
-    let mut flags = OpenFlags::default();
-    flags.remove(OpenFlags::SQLITE_OPEN_CREATE);
     let conn =
         Connection::open_with_flags(path, flags).map_err(|error| Failure(format!("{}: {error}", path.display())))?;
-    // A file haiyaku never migrated holds no book, and migrating it would write haiyaku's tables into an empty
-    // file or another program's database. One at an older version is migrated: the reads expect the current
-    // schema.
-    if haiyaku::store::schema_version(&conn)?.is_none() {
-        return Ok(None);
-    }
     Ok(Some(conn))
 }
 
 /// Foreign keys on, which the library's writes refuse to go without, and haiyaku's tables brought up to date.
 fn set_up(conn: Connection) -> Result<Connection, Failure> {
     conn.pragma_update(None, "foreign_keys", "ON").map_err(haiyaku::Error::from)?;
-    haiyaku::store::migrate(&conn)?;
+    migrate(&conn)?;
     Ok(conn)
 }
 

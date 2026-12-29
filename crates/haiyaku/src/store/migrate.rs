@@ -1,16 +1,21 @@
 //! The schema's version, and the runner that brings a database up to it.
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, ffi};
 
 use super::in_transaction;
 use crate::{Error, Result};
 
 /// The schema version this build reads and writes.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Migration `i` takes the schema from version `i` to version `i + 1`. A file in this list never changes
 /// once a database has run it: that database is past it and would never see the change.
-const MIGRATIONS: &[&str] = &[include_str!("schema/001_initial.sql"), include_str!("schema/002_overturned.sql")];
+const MIGRATIONS: &[&str] = &[
+    include_str!("schema/001_initial.sql"),
+    include_str!("schema/002_overturned.sql"),
+    include_str!("schema/003_collections.sql"),
+];
 
 // `migrate_with` takes the newest version from the length of its list, and callers compare against
 // `SCHEMA_VERSION`: a migration added without the bump must not build.
@@ -38,6 +43,24 @@ const _: () = assert!(MIGRATIONS.len() == SCHEMA_VERSION as usize);
 /// [`Error::Invalid`] when the version table has lost its row; [`Error::Sqlite`] when a statement fails.
 pub fn migrate(conn: &Connection) -> Result<()> {
     migrate_with(conn, MIGRATIONS)
+}
+
+/// Copies the main database into memory and migrates the copy with foreign keys enabled.
+/// The source is only read, so it can be on a read-only filesystem.
+///
+/// # Errors
+///
+/// Returns SQLite errors from copying the database (including when a writer keeps it locked)
+/// or errors from [`migrate`].
+pub fn migrated_copy(source: &Connection) -> Result<Connection> {
+    let mut copy = Connection::open_in_memory()?;
+    copy.pragma_update(None, "foreign_keys", true)?;
+    // -1 copies every page in one step, so a step that is not the last could not read the file.
+    if Backup::new(source, &mut copy)?.step(-1)? != StepResult::Done {
+        return Err(rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_BUSY), None).into());
+    }
+    migrate(&copy)?;
+    Ok(copy)
 }
 
 /// The version of the haiyaku schema in `conn`'s main database, or `None` where [`migrate`] has never run.

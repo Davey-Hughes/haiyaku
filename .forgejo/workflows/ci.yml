@@ -27,9 +27,9 @@ env:
 # No build volumes, so every run compiles from nothing: each runner's
 # `container.valid_volumes` admits only names matching `taiyaku-ci-*`.
 #
-# scripts/check-all.sh mirrors the steps from `Formatting` to `Test (without
-# extract and cli)`, and the `scripts` job's test. When one changes here,
-# change it there.
+# scripts/check-all.sh mirrors the steps from `Formatting` to `Test
+# (collections without extract and cli)`, and the `scripts` job's test.
+# When one changes here, change it there.
 
 jobs:
   check:
@@ -57,11 +57,10 @@ jobs:
       # linted both on and off from the commit that adds it.
       - name: Clippy (default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      # taiyaku's build of the crate: `default-features = false`, so neither
-      # `extract` nor `cli`. Every other step has `extract` on, so without this
-      # one and its test run below, ungated code that uses a module behind
-      # `extract` stays green here and breaks taiyaku. `bundled` is on because
-      # the tests have to link a SQLite, which taiyaku supplies itself.
+      # taiyaku builds with `default-features = false`, without `extract`,
+      # `cli` or `collections`. This lint and its test run below catch ungated
+      # uses of those modules. `bundled` is on to link SQLite for the tests;
+      # taiyaku supplies it itself.
       - name: Clippy (without extract and cli)
         run: cargo clippy --workspace --all-targets --no-default-features --features bundled -- -D warnings
       # `broken_intra_doc_links` only. An unresolved `[`name`]` is always a
@@ -74,6 +73,8 @@ jobs:
         run: cargo test --workspace --all-features
       - name: Test (without extract and cli)
         run: cargo test --workspace --no-default-features --features bundled
+      - name: Test (collections without extract and cli)
+        run: cargo test --workspace --no-default-features --features bundled,collections
       # Every other step compiles with rust-toolchain.toml's pin, and clippy's
       # `incompatible_msrv` skips dependencies and `#[test]` or `#[cfg(test)]` code,
       # so either could need more than `rust-version` promises and stay green

@@ -11,7 +11,7 @@ the manga and book reader, will use the library; the program will also cover
 shows through their subtitles.
 
 **Status:** the core crate exists: the schema, the store, the fold and the
-sidecars. Extraction and the `haiyaku` program exist too, with five
+sidecars. Extraction and the `haiyaku` program exist too, with six
 commands. `haiyaku extract <book.epub>` lists a book's table of contents,
 and `haiyaku extract <book.epub> --chapters 1-17` extracts those entries
 with a model, Claude by default, into a database.
@@ -21,7 +21,7 @@ writes a page that steps through them chapter by chapter, for checking a
 run. For a series, `haiyaku series <file>` stores the books and reading
 orders a series file names, `haiyaku link <file>` links the characters of
 each order across its books with a model, `haiyaku export` writes the
-sidecar of a book or of a series, and
+sidecar of a book, collection or series, and
 `haiyaku show <book.epub> --series <file>` shows a book's cast after the
 books before it in a reading order.
 
@@ -31,6 +31,197 @@ in the first later chapter with a new usable quote and no ordinary call.
 A name alone is not evidence. A link found on the retry takes effect from
 the chapter that supplied the new evidence. Rerunning `link` can make new
 billable calls when the retry has no cached reply.
+
+## Review an EPUB collection
+
+The `cli` feature includes the collection editor. For an EPUB containing
+several stories or plays:
+
+```sh
+haiyaku collection plays.epub --out works.toml
+haiyaku collection plays.epub --blocks plays.xhtml
+haiyaku collection plays.epub --check works.toml
+```
+
+`--out` writes an editable draft before publishing it at the requested
+path, and refuses to overwrite an existing file.
+Edit the TOML to correct boundaries and mark entries `kept` or `excluded`.
+If clipping a story leaves an excluded chapter without a valid end, replace
+that chapter row with a `[[excluded]]` entry giving its start and exclusive
+end. Stories that could include those blocks cannot be extracted until the
+range is resolved.
+Use `--blocks` with the exact archive path to find a zero-based block number
+for a target such as `{ path = "plays.xhtml", block = 2 }`. `--check`
+reads the draft without changing it and prints the navigation, story and
+chapter ranges, gaps, diagnostics, chapter sizes and estimated model calls
+before retries and cache hits. It exits nonzero if there are outstanding
+errors. When one unresolved story could overlap several others, the check
+reports that story's id and the number of affected stories together.
+All three modes run without a database or model and leave the EPUB untouched.
+
+### Extract reviewed stories
+
+```sh
+haiyaku extract plays.epub --collection works.toml --story island
+haiyaku extract plays.epub --collection works.toml --all-stories
+```
+
+Use a story id from the draft. Choose exactly one of `--story` and
+`--all-stories`; `--chapters` is for standalone books. The whole batch is
+checked before any model call, including the boundaries of already stored
+stories outside the selection. Each story gets its own cast, reply cache
+and chapter numbers. If a later story fails, the command has already
+printed the ids it committed. Run the same command again to skip unchanged
+completed stories and reuse replies cached for the unfinished story. The
+command reports stories skipped at preflight before setting up the backend.
+
+Use `--replace` to refresh a selected story, including changes to its title
+or chapter titles. Title changes to unselected stories are reported and
+left pending. Changing the ranges of completed stories or converting an
+already extracted standalone EPUB into a collection requires a fresh database.
+
+### View and link extracted stories
+
+`haiyaku show plays.epub --story island --at 2` shows Island's cast after
+its second chapter. Use `--html <file>` for a chapter-by-chapter page.
+A collection EPUB needs an explicit story id, even when only one story
+has been extracted.
+
+`haiyaku export plays.epub` writes `plays.haiyaku.db` beside the EPUB,
+including every completed story and its block ranges. `haiyaku export
+coast.toml` writes `coast.series.haiyaku.db` beside the series file, with
+only the ordered members, their layouts and the order links. Rust callers
+can import a collection by its EPUB hash with `store::import_collection`
+or a series with `store::import_series`. Compatible partial imports keep
+other stories in the library.
+`show` and `export` can read a read-only library, including an older
+standalone book or series library, without migrating the source file.
+
+In a series file, use a path string for a standalone book and a path plus
+story id for a collection member. Each path is relative to the series file.
+Stories in the same EPUB can be separate members:
+
+```toml
+name = "coast"
+title = "Coast"
+
+[books]
+island = { path = "plays.epub", story = "island" }
+port = { path = "plays.epub", story = "port" }
+crossing = "crossing.epub"
+
+[[order]]
+name = "published"
+books = ["island", "port", "crossing"]
+```
+
+Run `haiyaku series coast.toml` to store the orders and
+`haiyaku link coast.toml` to link their characters. With
+`show --series coast.toml`, the first order is the default; use `--order NAME`
+to pick another. The cast includes only the earlier members of that order
+and the selected story through `--at`. A link takes effect after its evidence
+chapter is finished. Omit `--series` for the selected story's own cast.
+
+### Edit from Rust
+
+Rust callers can enable `collections` with default features off. For example,
+in a downstream `Cargo.toml` pointing at a checkout of this repository:
+
+```toml
+[dependencies]
+haiyaku = { path = "../haiyaku/crates/haiyaku", default-features = false, features = ["collections"] }
+```
+
+Open an EPUB with `collections::Editor::open` and call `propose()` to
+inspect suggested stories, chapter boundaries, exclusions and review
+issues. `entries()` gives the nested navigation; `blocks(path)` gives
+the numbered text blocks for a spine document, including in EPUBs without
+a usable table of contents. `book::IndexedBook::resolve` maps fragment
+links to zero-based spine and block positions.
+
+Use `Draft::apply(Edit::...)` to revise entries by id, or `Editor::apply`
+to join across equivalent anchors and block targets. Use `Editor::check`
+to review the effective ranges, gaps, diagnostics, chapter sizes and
+estimated model calls. `Editor::select` checks a named story or all
+non-excluded stories and returns a snapshot of their validated ranges.
+To exclude material inside a proposed story, adjust or split the story
+around the gap before selecting it. If an excluded chapter no longer has a
+valid end, replace its row with an `Excluded` entry whose range you specify.
+
+Save a draft with `Draft::to_toml` and reopen it against the same EPUB
+with `Editor::resume`. The editable text keeps entry ids, decisions and
+prior issue explanations, even when review is unfinished. Use
+`Editor::check` after reopening to see which issues still apply.
+
+This function takes the id of a scene the caller located in the proposed
+draft and a corrected block chosen from `editor.blocks(document)`. It saves
+an unfinished draft, resumes it and confirms the correction in memory:
+
+```rust
+use std::path::Path;
+
+use haiyaku::collections::{Boundary, Edit, Editor, Report, Target};
+
+pub fn review_scene(
+    epub: &Path,
+    scene_id: &str,
+    document: &str,
+    block: u32,
+) -> haiyaku::Result<Report> {
+    let editor = Editor::open(epub)?;
+    let mut draft = editor.propose();
+    editor.apply(
+        &mut draft,
+        Edit::MoveBoundary {
+            id: scene_id.into(),
+            boundary: Boundary::Start,
+            target: Target::Block { path: document.into(), block },
+        },
+    )?;
+
+    let saved = draft.to_toml()?;
+    let mut resumed = editor.resume(&saved)?;
+    editor.apply(&mut resumed, Edit::Accept { id: scene_id.into() })?;
+    Ok(editor.check(&resumed))
+}
+```
+
+Use `Selection::preflight(&conn, replace)` to check a selected draft against
+a migrated library. The report lists ready and skipped ids, conflicts and
+pending title changes to unselected stories. Preflight is read-only and
+works with `collections` alone. Enable `extract` as well to pass the
+selection, a model backend and `extract::BatchOptions` to
+`extract::extract_selection`. Its `Progress::Completed` event identifies each
+committed story even if a later story fails. The extraction connection must
+have foreign keys enabled and be outside a transaction.
+
+### Store completed story logs in Rust
+
+The `store` API works without `collections`, `extract` or `cli`. After
+`store::migrate`, use `store::story_key` to derive a log key from the EPUB's
+SHA-256 and a stable story id, then pass that log and its `StoryLayout` to
+`store::write_story`. The layout holds the full spine with block counts,
+the start of each local chapter and the exclusive end of the story.
+Use the log key with `store::read_book` and the physical EPUB hash with
+`store::read_layout`.
+
+Stories in one file can be added independently if their ranges are
+disjoint. A changed log requires explicit replacement; moving a stored
+boundary or converting an existing standalone book requires a fresh database.
+
+### Look up a cast at a tap
+
+Without opening the EPUB, pass a `Tap` with the physical file's SHA-256,
+exact document path, zero-based block and block numbering version (`1`)
+to `story_at` or `cast_at_block`. `story_at` returns the story's id, log
+key (for `store::read_book` or `store::series_holding`), title and finished
+chapter count. `cast_at_block` includes facts only through the last
+finished chapter, with earlier books or stories included in a selected
+series order. Both return `None` in a gap or unextracted story.
+
+For a collection, the document-only calls `cast_at` and
+`store::finished_chapters` require every block in a nonempty document to
+have the same story and cutoff, even when passed a story's log key.
 
 [docs/status.md](docs/status.md) says where the project stands.
 

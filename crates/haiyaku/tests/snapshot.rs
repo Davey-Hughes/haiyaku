@@ -1,4 +1,4 @@
-//! `cast_at`, `read_book`, `read_series`, `read_links` and `finished_chapters` each read with several
+//! `cast_at`, `cast_at_block`, `read_book`, `read_series`, `read_links` and `finished_chapters` read with several
 //! statements, and what they return has to be of one state of the database, whatever another connection
 //! commits between two of those statements.
 
@@ -7,13 +7,16 @@ mod common;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use common::stories::{OTHER_FILE, story};
 use common::{db, keeper, keepers, keepers_links, keepers_logs, keepers_return};
 use haiyaku::fold::fold_book;
-use haiyaku::log::BookLog;
+use haiyaku::log::{BookLog, EventBody};
 use haiyaku::store::{
     Order, Series, finished_chapters, migrate, put_links, put_series, read_book, read_links, read_series, write_book,
+    write_story,
 };
-use haiyaku::{Error, Result, Scope, cast_at};
+use haiyaku::{Error, Result, Scope, Tap, cast_at, cast_at_block};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, ErrorCode};
 use tempfile::TempDir;
 
@@ -82,19 +85,15 @@ fn reordered() -> Series {
 }
 
 /// A connection to a new library file in `dir` that holds `keeper()` in a series of its own, set up so
-/// that another connection makes the write `rewrite` in the middle of the next call that reads `table`.
+/// that another connection makes `rewrite` just before the SQL statement containing `statement` runs.
 ///
-/// Nothing outside a call can run between two of its statements, so the reader is made to stop itself. A
-/// temporary view stands in for `table` and also reads a second database file, which another connection
-/// holds locked. The first statement to read `table` finds that file busy and calls the reader's busy
-/// handler, which runs `rewrite` on a third connection and then unlocks the file. That statement
-/// had begun to read the library before it stopped, so the rewrite reaches the statements after it, unless
-/// the whole call reads one snapshot. The library is in WAL mode, where a write can commit while a reader
-/// is at work.
+/// Choose a statement after a read of the library. SQLite's trace callback runs the write on a separate
+/// connection between those reads, so the second statement sees the rewrite unless the whole call reads
+/// one snapshot. WAL lets the writer commit while the reader has a snapshot open.
 fn interrupted_reader(
     dir: &Path,
-    table: &str,
-    mut rewrite: impl FnMut(&mut Connection) -> Result<()> + Send + 'static,
+    statement: &'static str,
+    rewrite: impl FnOnce(&mut Connection) -> Result<()> + Send + 'static,
 ) -> (Connection, Written) {
     let library = dir.join("library.db");
     let mut writer = Connection::open(&library).unwrap();
@@ -104,34 +103,22 @@ fn interrupted_reader(
     write_book(&mut writer, &keeper()).unwrap();
     put_series(&mut writer, &alone()).unwrap();
 
-    let gate_file = dir.join("gate.db");
-    let gate = Connection::open(&gate_file).unwrap();
-    gate.execute_batch("CREATE TABLE held (x)").unwrap();
-
     let mut reader = Connection::open(&library).unwrap();
-    reader.execute("ATTACH DATABASE ?1 AS gate", [gate_file.to_str().unwrap()]).unwrap();
-    reader
-        .execute_batch(&format!(
-            "CREATE TEMP VIEW {table} AS
-             SELECT * FROM main.{table} WHERE (SELECT count(*) FROM gate.held) >= 0"
-        ))
-        .unwrap();
-    // After the reader has attached the file, which reads it.
-    gate.execute_batch("BEGIN EXCLUSIVE").unwrap();
-
     let written = Written::default();
     let outcome = Arc::clone(&written);
+    let mut rewrite = Some(rewrite);
     reader
-        .busy_handler(Some(move |_| {
-            let mut outcome = outcome.lock().unwrap();
-            // Once only: a second call means the file is still locked, and giving up fails the read
-            // rather than hanging the test.
-            if outcome.is_some() {
-                return false;
-            }
-            *outcome = Some(rewrite(&mut writer).map_err(|e| e.to_string()));
-            gate.execute_batch("ROLLBACK").is_ok()
-        }))
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(stmt, _) = event
+                    && stmt.sql().contains(statement)
+                    && let Some(rewrite) = rewrite.take()
+                {
+                    *outcome.lock().unwrap() = Some(rewrite(&mut writer).map_err(|e| e.to_string()));
+                }
+            }),
+        )
         .unwrap();
     (reader, written)
 }
@@ -145,7 +132,7 @@ fn cast_at_reads_one_state_while_the_book_is_rewritten() {
     let dir = dir();
     // The series is read after the reader's position and before the events.
     let (reader, written) =
-        interrupted_reader(dir.path(), "haiyaku_series", |writer| write_book(writer, &started_later()));
+        interrupted_reader(dir.path(), "haiyaku_series WHERE name", |writer| write_book(writer, &started_later()));
 
     let cast = cast_at(&reader, &hash(), "c2.xhtml", &in_series()).unwrap();
     assert_written(&written);
@@ -157,11 +144,43 @@ fn cast_at_reads_one_state_while_the_book_is_rewritten() {
 }
 
 #[test]
+fn cast_at_block_reads_one_state_while_the_story_is_replaced() -> Result<()> {
+    let dir = dir();
+    let (layout, log) = story(OTHER_FILE, "island", &[1, 3], 5);
+    let mut replaced = log.clone();
+    let EventBody::Introduced { name, .. } = &mut replaced.events[0].body else { unreachable!() };
+    name.text = "Bea".into();
+    name.given = Some("Bea".into());
+    replaced.events[0].quote = "Bea lit the lamp.".into();
+    let (reader, written) = {
+        let layout = layout.clone();
+        let replaced = replaced.clone();
+        interrupted_reader(dir.path(), "haiyaku_series WHERE name", move |writer| {
+            write_story(writer, &layout, &replaced, true)
+        })
+    };
+    let mut setup = Connection::open(dir.path().join("library.db"))?;
+    setup.pragma_update(None, "foreign_keys", true)?;
+    write_story(&mut setup, &layout, &log, false)?;
+    put_series(
+        &mut setup,
+        &Series { orders: vec![Order { name: "published".into(), books: vec![log.book.sha256.clone()] }], ..alone() },
+    )?;
+
+    let tap = Tap { file: OTHER_FILE, document: "plays.xhtml", block: 3, version: 1 };
+    let cast = cast_at_block(&reader, &tap, &in_series())?;
+    assert_written(&written);
+    assert_eq!(cast, Some(fold_book(&log, 1)));
+    assert_eq!(cast_at_block(&reader, &tap, &in_series())?, Some(fold_book(&replaced, 1)));
+    Ok(())
+}
+
+#[test]
 fn read_book_reads_one_state_while_the_book_is_rewritten() {
     let dir = dir();
     // The chapters are read after the book's record and before its documents, entities and events.
     let (reader, written) =
-        interrupted_reader(dir.path(), "haiyaku_chapter", |writer| write_book(writer, &started_later()));
+        interrupted_reader(dir.path(), "haiyaku_chapter WHERE book", |writer| write_book(writer, &started_later()));
 
     let log = read_book(&reader, &hash()).unwrap();
     assert_written(&written);
@@ -173,8 +192,9 @@ fn read_book_reads_one_state_while_the_book_is_rewritten() {
 fn read_series_reads_one_state_while_the_series_is_replaced() {
     let dir = dir();
     // The orders are read after the series' title and before the books of each.
-    let (reader, written) =
-        interrupted_reader(dir.path(), "haiyaku_order", |writer| put_series(writer, &reordered()).map(drop));
+    let (reader, written) = interrupted_reader(dir.path(), "haiyaku_order WHERE series", |writer| {
+        put_series(writer, &reordered()).map(drop)
+    });
 
     let series = read_series(&reader, "keepers").unwrap();
     assert_written(&written);
@@ -188,7 +208,7 @@ fn read_links_reads_one_state_while_the_series_is_replaced() {
     let dir = dir();
     // The order is looked for first, and its links are read after.
     let (reader, written) =
-        interrupted_reader(dir.path(), "haiyaku_order", |writer| put_series(writer, &reordered()).map(drop));
+        interrupted_reader(dir.path(), "haiyaku_link l", |writer| put_series(writer, &reordered()).map(drop));
     // Links take two books, so the library gets the second and the series of both before the read.
     let mut library = Connection::open(dir.path().join("library.db")).unwrap();
     library.pragma_update(None, "foreign_keys", "ON").unwrap();
@@ -208,9 +228,9 @@ fn read_links_reads_one_state_while_the_series_is_replaced() {
 #[test]
 fn finished_chapters_reads_one_state_while_the_book_is_rewritten() {
     let dir = dir();
-    // The document's place is read first, and the chapters that end before it are counted after.
+    // Interrupt after reading the document's place, just before counting chapters that end before it.
     let (reader, written) =
-        interrupted_reader(dir.path(), "haiyaku_document", |writer| write_book(writer, &without_front_matter()));
+        interrupted_reader(dir.path(), "max(ordinal)", |writer| write_book(writer, &without_front_matter()));
 
     let finished = finished_chapters(&reader, &hash(), "c2.xhtml").unwrap();
     assert_written(&written);

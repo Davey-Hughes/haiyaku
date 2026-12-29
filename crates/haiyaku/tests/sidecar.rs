@@ -6,13 +6,18 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{db, keeper, keeper_with_appearance, keepers, keepers_links, keepers_logs, keepers_return, version_one};
-use haiyaku::Error;
+use common::stories::{FILE, OTHER_FILE, at, story};
+use common::{
+    VERSION_TWO, db, keeper, keeper_with_appearance, keepers, keepers_links, keepers_logs, keepers_return, version_one,
+};
+use haiyaku::fold::EntityKey;
 use haiyaku::log::BookLog;
 use haiyaku::store::{
-    SCHEMA_VERSION, Series, export_book, export_series, import_book, import_series, put_links, put_series, read_book,
-    read_links, read_series, schema_version, sha256_file, write_book,
+    Link, LinkMethod, Order, SCHEMA_VERSION, Series, export_book, export_collection, export_series, import_book,
+    import_collection, import_series, put_links, put_series, read_book, read_layout, read_links, read_series,
+    schema_version, sha256_file, write_book, write_story,
 };
+use haiyaku::{Error, Result};
 use rusqlite::Connection;
 use tempfile::TempDir;
 
@@ -95,6 +100,130 @@ fn export_then_import() {
     let mut target = db();
     import_book(&mut target, &sidecar, &hash()).unwrap();
     assert_eq!(read_book(&target, &hash()).unwrap(), keeper());
+}
+
+#[test]
+fn collection_sidecars_are_atomic() -> Result<()> {
+    let dir = dir();
+    let partial = dir.path().join("partial.db");
+    let complete = dir.path().join("complete.db");
+    let (first, original) = story(FILE, "first", &[1, 2], 4);
+    let (second, second_log) = story(FILE, "second", &[5, 7], 9);
+    let first_key = original.book.sha256.clone();
+    let changed = extracted_again(original.clone());
+    let mut source = db();
+    write_story(&mut source, &first, &original, false)?;
+    export_collection(&source, FILE, &partial)?;
+    write_story(&mut source, &first, &changed, true)?;
+    write_story(&mut source, &second, &second_log, false)?;
+    export_collection(&source, FILE, &complete)?;
+
+    let mut db = db();
+    assert!(matches!(import_collection(&mut db, &complete, OTHER_FILE), Err(Error::HashMismatch { .. })));
+    assert_no_book(&db);
+    import_collection(&mut db, &partial, FILE)?;
+    assert_eq!(read_layout(&db, FILE)?, std::slice::from_ref(&first));
+    assert_eq!(read_book(&db, &first_key)?, original);
+    assert!(import_book(&mut db, &partial, &first_key).is_err());
+    assert!(export_book(&source, &first_key, &dir.path().join("detached.db")).is_err());
+
+    // Both ranges are valid in isolation, but this stored story blocks the second import.
+    let (unrelated, unrelated_log) = story(FILE, "unrelated", &[6], 8);
+    write_story(&mut db, &unrelated, &unrelated_log, false)?;
+    assert!(
+        matches!(import_collection(&mut db, &complete, FILE), Err(Error::Invalid(why)) if why.contains("overlaps"))
+    );
+    assert_eq!(read_book(&db, &first_key)?, original);
+    assert_eq!(read_book(&db, &unrelated_log.book.sha256)?, unrelated_log);
+
+    // Start with the later story, then import just the first; partial imports keep other stories.
+    let mut target = common::db();
+    write_story(&mut target, &second, &second_log, false)?;
+    target.execute_batch("CREATE TEMP TABLE haiyaku_story (unrelated TEXT)")?;
+    import_collection(&mut target, &partial, FILE)?;
+    for _ in 0..2 {
+        import_collection(&mut target, &complete, FILE)?;
+        assert_eq!(read_layout(&target, FILE)?, [first.clone(), second.clone()]);
+        assert_eq!(read_book(&target, &first_key)?, changed);
+        assert_eq!(read_book(&target, &second_log.book.sha256)?, second_log);
+    }
+
+    let file = Connection::open(&complete)?;
+    file.execute("UPDATE haiyaku_story SET id = 'forged' WHERE id = 'second'", [])?;
+    assert!(matches!(import_collection(&mut db, &complete, FILE), Err(Error::Invalid(why)) if why.contains("key")));
+    assert_eq!(read_book(&db, &first_key)?, original);
+    Ok(())
+}
+
+#[test]
+fn series_exports_only_members() -> Result<()> {
+    let dir = dir();
+    let path = dir.path().join("coast.db");
+    let mut source = db();
+    let mut db = db();
+    let (first, original) = story(FILE, "first", &[1], 3);
+    let (second, second_log) = story(FILE, "second", &[4, 6], 8);
+    let (unrelated, unrelated_log) = story(FILE, "unrelated", &[8], 9);
+    let (other, other_log) = story(OTHER_FILE, "other", &[1], 3);
+    let first_key = original.book.sha256.clone();
+    let second_key = second_log.book.sha256.clone();
+    let ordinary = keepers_return();
+    let series = Series {
+        name: "coast".into(),
+        title: "Coast".into(),
+        orders: vec![Order {
+            name: "published".into(),
+            books: vec![first_key.clone(), second_key.clone(), ordinary.book.sha256.clone()],
+        }],
+    };
+    let order = &series.orders[0].name;
+    let old_links = vec![Link {
+        earlier: EntityKey { book: first_key.clone(), id: "ada".into() },
+        later: EntityKey { book: second_key.clone(), id: "ada".into() },
+        method: LinkMethod::Model { quote: "Ada lit the lamp.".into() },
+        chapter: 1,
+        at: at(4),
+    }];
+    let logs = [original.clone(), second_log.clone(), ordinary.clone()];
+    for library in [&mut source, &mut db] {
+        for (layout, log) in
+            [(&first, &original), (&second, &second_log), (&unrelated, &unrelated_log), (&other, &other_log)]
+        {
+            write_story(library, layout, log, false)?;
+        }
+        write_book(library, &ordinary)?;
+        put_series(library, &series)?;
+        put_links(library, &series.name, order, &old_links, &logs)?;
+    }
+
+    export_series(&source, &series.name, &path)?;
+    let sidecar = Connection::open(&path)?;
+    assert_eq!(count(&sidecar, "haiyaku_book"), 3);
+    assert_eq!(count(&sidecar, "haiyaku_collection"), 1);
+    assert_eq!(read_layout(&sidecar, FILE)?, [first.clone(), second]);
+    assert_eq!(read_book(&sidecar, &ordinary.book.sha256)?, ordinary);
+    drop(sidecar);
+    for _ in 0..2 {
+        assert_eq!(import_series(&mut db, &path)?, series);
+        assert_eq!(read_links(&db, &series.name, order)?, old_links);
+        assert_eq!(read_book(&db, &unrelated_log.book.sha256)?, unrelated_log);
+        assert_eq!(read_book(&db, &other_log.book.sha256)?, other_log);
+    }
+
+    let file = Connection::open(&path)?;
+    file.execute("UPDATE haiyaku_book SET title = 'Changed' WHERE sha256 = ?1", [&first_key])?;
+    file.execute("UPDATE haiyaku_story SET end_block = 2 WHERE book = ?1", [&second_key])?;
+    assert!(import_series(&mut db, &path).is_err());
+    assert_eq!(read_book(&db, &first_key)?, original);
+    assert_eq!(read_links(&db, &series.name, order)?, old_links);
+
+    file.execute("UPDATE haiyaku_story SET end_block = 8 WHERE book = ?1", [&second_key])?;
+    file.pragma_update(None, "foreign_keys", false)?;
+    file.execute("DELETE FROM haiyaku_book WHERE sha256 = ?1", [&second_key])?;
+    assert!(matches!(import_series(&mut db, &path), Err(Error::Invalid(why)) if why.contains(&second_key)));
+    assert_eq!(read_book(&db, &first_key)?, original);
+    assert_eq!(read_links(&db, &series.name, order)?, old_links);
+    Ok(())
 }
 
 #[test]
@@ -253,6 +382,35 @@ fn import_migrates_a_version_one_sidecar() {
     assert_eq!(read_book(&target, &hash()).unwrap(), log);
     assert!(fs::read(&sidecar).unwrap() == before, "the import changed the sidecar's bytes");
     assert_eq!(files(dir.path()), ["keeper.haiyaku.db"]);
+}
+
+#[test]
+fn imports_v1_and_v2_series_without_rewriting_them() -> Result<()> {
+    let dir = dir();
+    let log = keeper_with_appearance();
+    let series = Series {
+        name: "keepers".into(),
+        title: "Keepers".into(),
+        orders: vec![Order { name: "published".into(), books: vec![log.book.sha256.clone()] }],
+    };
+    for version in [1, 2] {
+        let path = dir.path().join(format!("v{version}.db"));
+        let mut source = Connection::open(&path)?;
+        source.pragma_update(None, "foreign_keys", true)?;
+        version_one(&source, &log);
+        if version == 2 {
+            source.execute_batch(VERSION_TWO)?;
+            source.execute("UPDATE main.haiyaku_schema SET version = 2", [])?;
+        }
+        put_series(&mut source, &series)?;
+        drop(source);
+        let before = fs::read(&path)?;
+        let mut target = db();
+        assert_eq!(import_series(&mut target, &path)?, series);
+        assert_eq!(read_book(&target, &log.book.sha256)?, log);
+        assert_eq!(fs::read(&path)?, before);
+    }
+    Ok(())
 }
 
 #[test]
@@ -416,6 +574,38 @@ fn failed_series_import_changes_nothing() {
     assert_eq!(read_links(&target, "lighthouse", "published").unwrap(), keepers_links());
     assert!(matches!(read_series(&target, "keepers"), Err(Error::NotFound(_))));
     assert_eq!(count(&target, "haiyaku_link"), 2);
+}
+
+#[test]
+fn series_import_refuses_orphan_order_rows() -> Result<()> {
+    let dir = dir();
+    for (table, edit) in [
+        ("haiyaku_link", "UPDATE main.haiyaku_link SET order_name = 'missing'"),
+        (
+            "haiyaku_order_book",
+            "INSERT INTO main.haiyaku_order_book
+             SELECT series, 'missing', position, book FROM main.haiyaku_order_book",
+        ),
+        ("haiyaku_order", "INSERT INTO main.haiyaku_order VALUES ('missing', 'published', 0)"),
+    ] {
+        let path = dir.path().join(format!("{table}.db"));
+        export_series(&library(), "keepers", &path)?;
+        let source = Connection::open(&path)?;
+        source.pragma_update(None, "foreign_keys", false)?;
+        source.execute(edit, [])?;
+        drop(source);
+
+        let mut target = library();
+        let original = keeper();
+        let old_links = read_links(&target, "keepers", "published")?;
+        target.execute_batch("CREATE TEMP TABLE haiyaku_order (unrelated TEXT)")?;
+        let result = import_series(&mut target, &path);
+        assert_eq!(read_links(&target, "keepers", "published")?, old_links, "{table}: {result:?}");
+        assert_eq!(read_book(&target, &original.book.sha256)?, original);
+        assert_eq!(read_series(&target, "keepers")?, keepers());
+        assert!(matches!(&result, Err(Error::Invalid(why)) if why.contains(table)), "{result:?}");
+    }
+    Ok(())
 }
 
 #[test]

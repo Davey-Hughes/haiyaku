@@ -4,14 +4,14 @@
 use std::path::{Path, PathBuf};
 
 use haiyaku::Error;
-use haiyaku::store::{export_book, export_series, sha256_file};
+use haiyaku::store::{export_book, export_collection, export_series, sha256_file};
 
 use crate::paths::{self, Env};
 use crate::{Failure, open_existing_database, say, series};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
-    /// An extracted book, an EPUB, whose sidecar is <stem>.haiyaku.db beside it; or a series file stored with
+    /// An extracted EPUB (book or collection), whose sidecar is <stem>.haiyaku.db beside it; or a series file stored with
     /// haiyaku series, whose sidecar, named after the series, is <name>.series.haiyaku.db beside the file
     path: PathBuf,
 }
@@ -35,7 +35,11 @@ fn book(path: &Path, database: &Path) -> Result<PathBuf, Failure> {
     let not_extracted = || Failure(format!("{} has not been extracted into {}", path.display(), database.display()));
     let Some(conn) = open_existing_database(database)? else { return Err(not_extracted()) };
     let sidecar = path.with_extension("haiyaku.db");
-    match export_book(&conn, &sha256, &sidecar) {
+    let exported = match export_collection(&conn, &sha256, &sidecar) {
+        Err(Error::NotFound(_)) => export_book(&conn, &sha256, &sidecar),
+        result => result,
+    };
+    match exported {
         Ok(()) => Ok(sidecar),
         Err(Error::NotFound(_)) => Err(not_extracted()),
         Err(error) => Err(Failure(format!("{}: {error}", sidecar.display()))),

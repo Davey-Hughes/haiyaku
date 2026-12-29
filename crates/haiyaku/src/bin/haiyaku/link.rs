@@ -58,18 +58,18 @@ pub fn run(args: &Args, db: Option<&Path>, env: Env<'_>) -> Result<(), Failure> 
     // is held, and is the command's once the links are stored.
     let mut unsaid = None;
     for order in orders {
-        link_one_order(&mut conn, &series.name, order, backend.as_ref(), cache.as_deref(), &mut unsaid)?;
+        link_one_order(&mut conn, &file, order, backend.as_ref(), cache.as_deref(), &mut unsaid)?;
     }
     unsaid.map_or(Ok(()), Err)
 }
 
-/// Links `order` of the stored series `series` with `backend`, with replies kept in `cache` when there is one,
+/// Links `order` of the stored series in `file` with `backend`, with replies kept in `cache` when there is one,
 /// stores its links in place of those it had and prints its report. A progress line that cannot be written goes
 /// into `unsaid` unless it holds one already. Nothing is stored for the order unless every call of it is answered
 /// and the database still holds every log the calls were made from, and the order with the same books.
 fn link_one_order(
     conn: &mut Connection,
-    series: &str,
+    file: &series::SeriesFile,
     order: &Order,
     backend: &dyn Backend,
     cache: Option<&Path>,
@@ -86,18 +86,26 @@ fn link_one_order(
         }
     })
     .map_err(in_order)?;
-    put_links(conn, series, &order.name, &links, &logs).map_err(|error| not_stored(&order.name, error, &logs))?;
+    put_links(conn, &file.series.name, &order.name, &links, &logs).map_err(|error| {
+        not_stored(&order.name, error, |key| {
+            let title = title(key, &logs);
+            match file.books.get(key) {
+                Some(source) if source.story.is_some() => format!("{title} ({source})"),
+                _ => title.to_owned(),
+            }
+        })
+    })?;
     say(&reported(&order.name, &logs, &links, &report))
 }
 
-/// Why `put_links` stored nothing for `order`, whose links were made against `logs`.
-fn not_stored(order: &str, error: haiyaku::Error, logs: &[BookLog]) -> Failure {
+/// Why `put_links` stored nothing for `order`, describing a replaced log by its key.
+fn not_stored(order: &str, error: haiyaku::Error, describe: impl FnOnce(&str) -> String) -> Failure {
     match error {
         // The owner knows the book by its title, and a rerun is the way out: it links against the log stored now.
         haiyaku::Error::LogReplaced { book } => Failure(format!(
             "order {order}: {} was extracted or imported again while linking ran, so the order's links were not \
              stored: run haiyaku link again",
-            title(&book, logs)
+            describe(&book)
         )),
         // A rerun links the order as it is stored now, or asks for haiyaku series when the file says otherwise.
         haiyaku::Error::OrderReplaced { series, .. } => Failure(format!(
@@ -163,9 +171,9 @@ fn character(key: &EntityKey, name: &str, logs: &[BookLog]) -> String {
     format!("{} ({})", one_line(name), title(&key.book, logs))
 }
 
-/// The title of the book `sha256` among `logs`, or the hash for one that is not among them.
-fn title<'a>(sha256: &'a str, logs: &'a [BookLog]) -> &'a str {
-    logs.iter().find(|log| log.book.sha256 == sha256).map_or(sha256, |log| log.book.title.as_str())
+/// The title of the log `key` among `logs`, or the key for one that is not among them.
+fn title<'a>(key: &'a str, logs: &'a [BookLog]) -> &'a str {
+    logs.iter().find(|log| log.book.sha256 == key).map_or(key, |log| log.book.title.as_str())
 }
 
 /// What `call`'s reply came to.
@@ -193,7 +201,7 @@ fn one_line(text: &str) -> String {
 mod tests {
     use haiyaku::log::{BookLog, BookRecord};
 
-    use super::not_stored;
+    use super::{not_stored, title};
 
     #[test]
     fn a_book_or_a_series_stored_again_asks_for_a_rerun() {
@@ -207,7 +215,8 @@ mod tests {
             extracted_at: "2026-01-01T00:00:00Z".into(),
         };
         let logs = [BookLog { book, chapters: vec![], documents: vec![], entities: vec![], events: vec![] }];
-        let failure = not_stored("published", haiyaku::Error::LogReplaced { book: "e".repeat(64) }, &logs);
+        let describe = |key: &str| title(key, &logs).to_owned();
+        let failure = not_stored("published", haiyaku::Error::LogReplaced { book: "e".repeat(64) }, describe);
         assert_eq!(
             failure.0,
             "order published: The Reed Light was extracted or imported again while linking ran, so the order's \
@@ -215,12 +224,12 @@ mod tests {
         );
         let replaced = haiyaku::Error::OrderReplaced { series: "keepers".into(), order: "published".into() };
         assert_eq!(
-            not_stored("published", replaced, &logs).0,
+            not_stored("published", replaced, describe).0,
             "order published: series keepers was stored again while linking ran, so the order's links were not \
              stored: run haiyaku link again"
         );
         let other =
-            not_stored("published", haiyaku::Error::NotFound("order published of series keepers".into()), &logs);
+            not_stored("published", haiyaku::Error::NotFound("order published of series keepers".into()), describe);
         assert_eq!(other.0, "order published: order published of series keepers not found");
     }
 }
