@@ -1,6 +1,6 @@
 # Status
 
-Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-28.
+Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-29.
 
 ## Where it stands
 
@@ -182,10 +182,10 @@ either side where a name holds white space alone, the words beside it in the
 name's case or in capitals, and counts the middle dot's four forms as one
 mark, which closes O34
 ([the design](superpowers/specs/2026-11-29-haiyaku-hyphen-and-dot-design.md)).
-It was published to crates.io on 2026-11-29 from its tag, since deleted,
-and taiyaku took it in taiyaku PR #330 on 2026-11-30, which also put its
-stutter test's marks back to the whole name. The owner deleted the crate on
-2026-12-09, and every version up to 0.2.2 went with it. On 2026-12-10 the
+It was published to crates.io on 2026-11-29. On 2026-11-30 taiyaku PR #330
+took it and put the stutter test's marks back to the whole name.
+The owner deleted the crate on 2026-12-09, and every version up to 0.2.2
+went with it. On 2026-12-10 the
 owner created it again with 0.2.3, 0.2.2's code under a new number,
 published by hand from main as the new crate's first version (Decided).
 
@@ -273,17 +273,15 @@ first.
   trusted publishing cannot create a crate. [releasing.md](releasing.md) has
   the steps.
 - The owner deleted the haiyaku crate on crates.io on 2026-12-09 and created
-  it again with 0.2.3 on 2026-12-10, so that every published version records
-  a commit on main as rewritten on 2026-12-01: 0.1.0 to 0.2.2 recorded
-  commits of the old history. crates.io allows deleting a crate older than 72
-  hours that has one owner, no dependents on crates.io and under 1000
-  downloads a month, which haiyaku met on 2026-12-09. The new crate starts at
+  it again with 0.2.3 on 2026-12-10. crates.io allows deleting a crate
+  older than 72 hours if it has one owner, no dependents on crates.io and
+  fewer than 1000 downloads a month. The crate met all three conditions
+  on 2026-12-09. The new crate starts at
   0.2.3, 0.2.2's code under a new number, so that no version number names two
   different packages and the checksum taiyaku's Cargo.lock held for 0.2.2
   cannot clash with a second 0.2.2. The versions 0.1.0 to 0.2.2 went with the
-  old crate, and so did its trusted publisher, which was added again. The old
-  tags v0.2.1 and v0.2.2 were deleted, and v0.2.3 is tagged on the commit
-  0.2.3 was published from.
+  old crate, and so did its trusted publisher, which was added again.
+  The tag v0.2.3 marks the commit 0.2.3 was published from.
 - Every change lands as one squash commit through a pull request, merged with
   `forge-merge`; CI checks the title's width and each squash message.
   [pull-requests.md](pull-requests.md) has the rules.

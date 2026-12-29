@@ -23,7 +23,7 @@
 - Fixtures are invented. No text from the owner's books in the repository, a test or a commit message. The Korean fixture names (에이다 모건, 네드 모건, 단, 한 선장) are invented; 단지 and 단단히 stand where the design says 빌려서 and 빌딩.
 - Comments say why (the reason, the invariant, what breaks if it changes), never history or measurements; a comment may point at a design section or an O-number.
 - The shell is zsh with `noclobber`: `>` will not overwrite, use `>|`. `grep` is ugrep (use `/usr/bin/grep`). Run long commands into a log in the session scratchpad and read the summary lines; piping the gate itself through `tail` hides its exit status.
-- Branch `name-lookup` in the worktree `/home/davey/temp/haiyaku-wt/name-lookup`, cut from `origin/main` 7f08e17. Never push to `main`. Publishing 0.2.0 is not a task: it is the owner's, after the merge.
+- Use a worktree on branch `name-lookup`, cut from `origin/main` at the squash commit for PR #10. Never push to `main`. Publishing 0.2.0 is not a task: it is the owner's, after the merge.
 - Every task ends with `scripts/check-all.sh >| <scratchpad>/check-<task>.log 2>&1; echo "exit $?"` and `cargo +1.91.0 check --workspace --all-targets --all-features --locked`. Expected: every step of the script passes up to `cargo deny`, which is not installed on the desktop and stops the script there (O5); the 1.91 check passes.
 
 ## The builder's choices

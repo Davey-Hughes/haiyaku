@@ -23,7 +23,7 @@
 - Fixtures are invented. No text from the owner's books in the repository, a test or a commit message.
 - Comments say why (the reason, the invariant, what breaks if it changes), never history or measurements; a comment may point at a section of the design or an O-number.
 - The shell is zsh with `noclobber`: `>` will not overwrite, use `>|`. `grep` is ugrep (use `/usr/bin/grep`). Run long gates into a log file and read its summary; piping the gate itself through `tail` hides its exit status.
-- Branch `linking` in the worktree `/home/davey/temp/haiyaku-wt/linking`, cut from `main`; never push to `main`. Every task ends with `cargo test -p haiyaku --all-features` and `cargo +1.91.0 check --workspace --all-targets --all-features --locked` passing; Tasks 1 and 2 also run `cargo test -p haiyaku --no-default-features --features bundled`; Task 8 runs `scripts/check-all.sh` whole.
+- Use a worktree on branch `linking`, cut from `main`; never push to `main`. Every task ends with `cargo test -p haiyaku --all-features` and `cargo +1.91.0 check --workspace --all-targets --all-features --locked` passing; Tasks 1 and 2 also run `cargo test -p haiyaku --no-default-features --features bundled`; Task 8 runs `scripts/check-all.sh` whole.
 
 ## Review Focus
 

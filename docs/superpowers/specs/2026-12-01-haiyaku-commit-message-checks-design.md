@@ -2,14 +2,13 @@
 
 ## Why
 
-`main` was rewritten on 2026-12-01 so that every subject fits in 72 columns
-with ` (#N)` kept and every body is wrapped. Nothing yet keeps the next
-squash merge that way. redextape, taiyaku and subcheck carry a check that
-does: a pull request whose title would make a subject over 72 columns fails
-before the merge, and each squash commit on `main` is compared with the pull
-request it came from. haiyaku takes the same check, with every fix the three
-have merged since taiyaku's port (#333), so the four repositories run one
-script.
+Each squash commit on `main` needs a subject that fits in 72 columns
+including ` (#N)` and a wrapped body. Three other repositories already
+check both: a pull request whose title would make a subject over 72
+columns fails before the merge, and each squash commit on `main` is
+compared with the pull request it came from. haiyaku takes the same
+check, with every fix the three have merged since taiyaku's port (#333),
+so the four repositories run one script.
 
 ## Goals
 
@@ -28,7 +27,7 @@ script.
   merged. One known issue stays open there and here: a repository name or
   forge address set to an empty string is used as it is, not replaced by the
   default (the fallbacks use `??`).
-- No rewrite of existing history, no tag, no release.
+- No tag or release.
 - No pre-commit hook (redextape's local mirror); `scripts/check-all.sh` is
   haiyaku's.
 

@@ -47,27 +47,27 @@ mod tests {
         move |name| vars.iter().find(|(var, _)| *var == name).map(|(_, value)| OsString::from(value))
     }
 
-    const HOME: (&str, &str) = ("HOME", "/home/reader");
+    const HOME: (&str, &str) = ("HOME", "/reader");
 
     #[test]
     fn unset_xdg_variables_give_way_to_home() {
         let env = env(&[HOME]);
-        assert_eq!(database(&env).unwrap(), Path::new("/home/reader/.local/share/haiyaku/haiyaku.db"));
-        assert_eq!(cache(&env).unwrap(), Path::new("/home/reader/.cache/haiyaku"));
+        assert_eq!(database(&env).unwrap(), Path::new("/reader/.local/share/haiyaku/haiyaku.db"));
+        assert_eq!(cache(&env).unwrap(), Path::new("/reader/.cache/haiyaku"));
     }
 
     #[test]
     fn empty_xdg_variables_give_way_to_home() {
         let env = env(&[HOME, ("XDG_DATA_HOME", ""), ("XDG_CACHE_HOME", "")]);
-        assert_eq!(database(&env).unwrap(), Path::new("/home/reader/.local/share/haiyaku/haiyaku.db"));
-        assert_eq!(cache(&env).unwrap(), Path::new("/home/reader/.cache/haiyaku"));
+        assert_eq!(database(&env).unwrap(), Path::new("/reader/.local/share/haiyaku/haiyaku.db"));
+        assert_eq!(cache(&env).unwrap(), Path::new("/reader/.cache/haiyaku"));
     }
 
     #[test]
     fn relative_xdg_variables_give_way_to_home() {
         let env = env(&[HOME, ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "./cache")]);
-        assert_eq!(database(&env).unwrap(), Path::new("/home/reader/.local/share/haiyaku/haiyaku.db"));
-        assert_eq!(cache(&env).unwrap(), Path::new("/home/reader/.cache/haiyaku"));
+        assert_eq!(database(&env).unwrap(), Path::new("/reader/.local/share/haiyaku/haiyaku.db"));
+        assert_eq!(cache(&env).unwrap(), Path::new("/reader/.cache/haiyaku"));
     }
 
     #[test]
