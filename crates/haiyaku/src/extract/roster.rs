@@ -132,6 +132,29 @@ impl Roster {
             .collect()
     }
 
+    /// Listed provisional survivors still unnamed and first introduced in the preceding group.
+    pub(super) fn recent_descriptions<'a>(&self, number: u32, listed: &'a [String]) -> Vec<&'a str> {
+        if !self.list_all_survivors || number <= 1 {
+            return Vec::new();
+        }
+
+        let mut introductions: HashMap<_, u32> = HashMap::new();
+        for event in self.events() {
+            if let EventBody::Introduced { entity, .. } = &event.body {
+                introductions
+                    .entry(self.survivor(entity))
+                    .and_modify(|first| *first = (*first).min(event.chapter))
+                    .or_insert(event.chapter);
+            }
+        }
+
+        listed
+            .iter()
+            .map(String::as_str)
+            .filter(|&id| introductions.get(id) == Some(&(number - 1)) && self.shown_rank(id) == 0)
+            .collect()
+    }
+
     /// The ids a prompt for this chapter lists, in id order: each surviving character one of whose names, or a
     /// surname labelled in one of them, stands in the chapter, or that was last seen in one of the two chapters
     /// before it. A merged-away id is never listed; its survivor carries its names and its chapters. A surname
@@ -503,6 +526,76 @@ mod tests {
             assert_eq!(listed.pop().as_deref(), Some("c5"));
             let rows = roster.description_context(&listed);
             assert_eq!(rows, vec![("c1", vec!["c3"]), ("c2", vec!["c4"])]);
+        }
+
+        #[test]
+        fn recent_descriptions_order_and_rank() {
+            for (mut roster, provisional) in [(Roster::for_groups(), true), (Roster::new(), false)] {
+                push(&mut roster, 1, 0, 0, introduced("c1", name("the guard", None, None)));
+                push(&mut roster, 2, 0, 10, EventBody::Appeared { entity: "c1".into() });
+                push(&mut roster, 2, 0, 10, alias("c1", "the sentry"));
+                let title = Name { title: Some("Captain".into()), ..name("Captain", None, None) };
+                push(&mut roster, 2, 0, 11, introduced("c2", title));
+                push(&mut roster, 2, 0, 12, introduced("c3", name("the cook", None, None)));
+                push(&mut roster, 2, 0, 13, introduced("c4", name("the clerk", None, None)));
+                push(
+                    &mut roster,
+                    2,
+                    0,
+                    12,
+                    EventBody::Named { entity: "c3".into(), name: name("Ada", Some("Ada"), None) },
+                );
+                push(
+                    &mut roster,
+                    2,
+                    0,
+                    13,
+                    EventBody::Named { entity: "c4".into(), name: name("Marsh", None, Some("Marsh")) },
+                );
+                for (id, given, block) in
+                    [("c5", "Bea", 14), ("c6", "Cleo", 15), ("c7", "Dee", 16), ("c8", "Eli", 17), ("c9", "Fay", 18)]
+                {
+                    push(&mut roster, 2, 0, block, person(id, given));
+                }
+                push(&mut roster, 2, 0, 19, introduced("c10", name("the courier", None, None)));
+
+                let ids = listed(&roster, 3);
+                let subset = ["c10".into()];
+                if provisional {
+                    assert_eq!(roster.recent_descriptions(3, &ids), ["c2", "c10"]);
+                    assert_eq!(roster.recent_descriptions(3, &subset), ["c10"]);
+                    let third =
+                        ChapterText { number: 3, toc_entry: 3, title: String::new(), documents: 0..0, blocks: vec![] };
+                    let request = crate::extract::prompt(&roster, &third);
+                    assert!(request.contains("Unnamed characters first recorded in the preceding group: c2, c10\n"));
+                } else {
+                    assert!(roster.recent_descriptions(3, &ids).is_empty());
+                    assert!(roster.recent_descriptions(3, &subset).is_empty());
+                }
+                assert!(roster.recent_descriptions(4, &ids).is_empty());
+            }
+        }
+
+        #[test]
+        fn recent_descriptions_follow_merges() {
+            for (first_group, named) in [(2, false), (1, false), (2, true)] {
+                for (keep, other) in [("c1", "c2"), ("c2", "c1")] {
+                    let mut roster = Roster::for_groups();
+                    let first_block = if first_group == 1 { 9 } else { 10 };
+                    push(&mut roster, first_group, 0, first_block, introduced("c1", name("the guard", None, None)));
+                    let second =
+                        if named { person("c2", "Ada") } else { introduced("c2", name("the sentry", None, None)) };
+                    push(&mut roster, 2, 0, 11, second);
+                    push(&mut roster, 2, 0, 12, merge(keep, other));
+                    let ids = listed(&roster, 3);
+                    let refs = roster.recent_descriptions(3, &ids);
+                    if first_group == 2 && !named {
+                        assert_eq!(refs, [keep]);
+                    } else {
+                        assert!(refs.is_empty());
+                    }
+                }
+            }
         }
     }
 

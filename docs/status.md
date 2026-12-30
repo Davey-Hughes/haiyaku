@@ -92,12 +92,16 @@ calls runs first, then an independent pair for each usable group. Both streams
 commit in the same write transaction, which rechecks the full draft.
 The first provisional call can list the surviving IDs recorded beside an
 unnamed character in the block where its description or an alias in its
-introduction group was recorded. The clues come only from accepted earlier
-groups in this story and add no prose to the ten-block window. Sharing a
-block does not establish an identity or relationship; the model can still
-pick the wrong person or create a duplicate. Existing cards stay as recorded
-until re-extraction. With `--replace`, changed prompts can miss the reply
-cache and a different reply can change later requests, incurring new charges.
+introduction group was recorded. It can separately flag still-unnamed
+characters first recorded in the immediately preceding group, whether or not
+they had companions. Both clues come only from accepted earlier groups in
+this story and add no story prose to the ten-block window. Sharing a block
+does not establish a relationship, and neither clue establishes identity.
+The model can still pick the wrong person, create a duplicate card, or join
+two distinct people.
+Existing cards stay as recorded until re-extraction. With `--replace`,
+changed prompts can miss the reply cache and a different reply can change
+later requests, incurring new charges.
 If any ready story needs groups, Rust extraction rejects a pre-v4 library
 before any backend call and directs the caller to `store::migrate`. The CLI
 migrates the library before extracting.

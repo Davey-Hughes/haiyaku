@@ -334,8 +334,10 @@ fn description_context_ignores_completion() -> haiyaku::Result<()> {
         let calls = backend.calls.into_inner().unwrap();
         assert_eq!(calls.len(), 6);
         assert!(calls[4].contains("\nEarlier descriptions (ref | other refs recorded in the same block):\nc2 | c1\n"));
+        assert!(calls[4].contains("Unnamed characters first recorded in the preceding group: c2\n"));
         for (index, request) in calls.iter().enumerate() {
             assert_eq!(request.contains("Earlier descriptions"), index == 4, "request {index}");
+            assert_eq!(request.contains("Unnamed characters first recorded"), index == 4, "request {index}");
             assert_eq!(request.contains(ending), index < 2, "request {index}");
         }
 
@@ -354,6 +356,112 @@ fn description_context_ignores_completion() -> haiyaku::Result<()> {
             assert_eq!(&evidence, prior);
         } else {
             prior = Some(evidence);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recent_descriptions_at_the_boundary() -> haiyaku::Result<()> {
+    const COURIER: &str = "The courier knocked twice.";
+    const NELL: &str = "Nell left before sunrise.";
+    const NAME: &str = "The courier gave her name as Nell.";
+    const SECOND_COURIER: &str = "A second courier named Nell arrived.";
+    const JOIN: &str = "The courier was Nell all along.";
+
+    let courier = [("p:c1", "The courier")];
+    let both = [("p:c1", "The courier"), ("p:c2", "Nell")];
+    let nell = common::epub::name("Nell", Some("Nell"), None, None, None);
+    let cases = [
+        (
+            NAME,
+            json!({"characters": [{"ref": "c1", "name": nell, "aliases": [], "evidence": NAME}]}),
+            courier.as_slice(),
+            [("p:c1", "Nell")].as_slice(),
+            0,
+        ),
+        (
+            SECOND_COURIER,
+            json!({"characters": [{"ref": "new1", "name": nell, "aliases": [], "evidence": SECOND_COURIER}]}),
+            courier.as_slice(),
+            both.as_slice(),
+            0,
+        ),
+        (JOIN, json!({"same_as": [{"ref": "c2", "other": "c1", "evidence": JOIN}]}), &both, &[("p:c2", "Nell")], 0),
+        (JOIN, json!({"same_as": [{"ref": "c2", "other": "c1", "evidence": COURIER}]}), &both, &both, 1),
+    ];
+
+    let dir = TempDir::new()?;
+    for (current, choice, original, expected, rejected) in cases {
+        let entries = r##"<li><a href="../plays.xhtml#courier">The courier</a></li>"##;
+        let filler = "<p>The wind blows.</p>";
+        let first = if current == JOIN { NELL } else { "The wind blows." };
+        let body = format!(
+            r#"<h2 id="courier">The courier</h2><p>{first}</p>{}<p>{COURIER}</p><p>{current}</p>{}<p>The door closed.</p>"#,
+            filler.repeat(7),
+            filler.repeat(9),
+        );
+        let editor = Editor::open(&outlined_book(dir.path(), "courier.epub", entries, &body))?;
+        let mut draft = editor.propose();
+        draft.apply(Edit::Accept { id: draft.stories[0].id.clone() })?;
+        let selection = editor.select(&draft, Choice::All)?;
+        let file = &editor.book().sha256;
+
+        let mut introductions = vec![json!({
+            "ref": "new1", "name": common::epub::name("The courier", None, None, None, None),
+            "aliases": [], "evidence": COURIER,
+        })];
+        if current == JOIN {
+            introductions.push(json!({"ref": "new2", "name": nell, "aliases": [], "evidence": NELL}));
+        }
+        let replies = [json!({}), json!({}), json!({"characters": introductions}), json!({}), choice, json!({})];
+        let backend = RecordingReplay::new(&replies, || {});
+        let options = BatchOptions { cache: None, extracted_at: AT, replace: false };
+        let mut db = common::db();
+        let mut rejections = Vec::new();
+        extract_selection_with_groups(&mut db, &selection, &backend, &options, &mut |_| {}, &mut |group| {
+            rejections.push(group.rejected);
+        })?;
+        assert_eq!(rejections, [0, rejected]);
+
+        let calls = backend.calls.into_inner().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[4].contains("Unnamed characters first recorded in the preceding group: c1\n"));
+        for (index, request) in calls.iter().enumerate() {
+            assert_eq!(request.contains("Unnamed characters first recorded"), index == 4, "request {index}");
+        }
+
+        let cast = |block| cast_at_block(&db, &tap(file, block), &Scope::Book).map(Option::unwrap);
+        let mut earlier = Vec::new();
+        for block in [10, 19] {
+            let cast = cast(block)?;
+            let mut before = Vec::new();
+            for character in &cast.characters {
+                assert!(character.merged.is_empty(), "tap at {block}");
+                before.push((character.key.id.as_str(), character.name.text.as_str()));
+            }
+            before.sort_unstable();
+            assert_eq!(before, original, "tap at {block}");
+            earlier.push(cast);
+        }
+
+        let later = cast(20)?;
+        let mut after: Vec<_> = later
+            .characters
+            .iter()
+            .map(|character| (character.key.id.as_str(), character.name.text.as_str()))
+            .collect();
+        after.sort_unstable();
+        assert_eq!(after, expected);
+        if current == JOIN && rejected == 0 {
+            let survivor = &later.characters[0];
+            assert_eq!(survivor.merged.len(), 1);
+            assert_eq!(survivor.merged[0].id, "p:c1");
+        } else {
+            assert!(later.characters.iter().all(|character| character.merged.is_empty()));
+        }
+        for (block, before) in [10, 19].into_iter().zip(earlier) {
+            assert_eq!(cast(block)?, before);
         }
     }
     Ok(())

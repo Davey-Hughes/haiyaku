@@ -7,15 +7,15 @@ use crate::log::RelationKind;
 
 /// The version of [`SYSTEM`] and of the wording of [`prompt`] and [`reveal_prompt`], recorded with each extracted
 /// book so that its log says which prompts wrote it: raise it whenever one of them changes.
-pub const PROMPT_VERSION: u32 = 6;
+pub const PROMPT_VERSION: u32 = 7;
 
 /// The system text of every chapter's call.
 pub const SYSTEM: &str = "You record the characters of a book one chapter at a time, for a reader who has read to \
                           the end of this chapter and no further, and you reply with JSON only.";
 
 /// The prompt for `chapter`, given `roster`, the book before it: the chapter's title and text, the characters
-/// [`Roster::listed`] gives for the chapter and the relations between them, any earlier description context
-/// for a provisional group, then the rules of a reply.
+/// [`Roster::listed`] gives for the chapter and the relations between them, any description hints for a
+/// provisional group, then the rules of a reply.
 ///
 /// The chapter, the longest part by far, comes first and the rules last, where a model given a long document
 /// follows instructions best.
@@ -34,6 +34,12 @@ pub fn prompt(roster: &Roster, chapter: &ChapterText) -> String {
             prompt.push_str(&row(&[id, &companions.join(", ")]));
         }
         prompt.push_str(DESCRIPTION_CONTEXT);
+    }
+    let recent = roster.recent_descriptions(chapter.number, &listed);
+    if !recent.is_empty() {
+        prompt
+            .push_str(&format!("\nUnnamed characters first recorded in the preceding group: {}\n", recent.join(", ")));
+        prompt.push_str(RECENT_DESCRIPTIONS);
     }
     prompt.push('\n');
     prompt.push_str(&rules());
@@ -92,6 +98,11 @@ neither a relationship nor identity. A different companion does not rule out a r
 earlier description's ref only when this chapter's text supports continuity. If the person merits inclusion and \
 the only match is the description, use a fresh ref (new1, new2, ...). Keep names for distinct people off each \
 other's alias lists.\n";
+
+const RECENT_DESCRIPTIONS: &str = "The opening may continue a scene. If this chapter identifies a listed character \
+by name, reuse that ref and give the name. If it shows that two listed refs are one person, use same_as with \
+evidence from this chapter. Recency alone never establishes identity, even with a single ref. Keep distinct people \
+separate.\n";
 
 /// How the order of a relation's two characters reads, in both calls' rules alike.
 const DIRECTION: &str = "The order of from and to matters only for mentor, serves and owns, which run from the \

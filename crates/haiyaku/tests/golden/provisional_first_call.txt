@@ -23,6 +23,9 @@ c2 | c1
 
 These refs give context from the introduction group. Sharing a block proves neither a relationship nor identity. A different companion does not rule out a returning character. Reuse an earlier description's ref only when this chapter's text supports continuity. If the person merits inclusion and the only match is the description, use a fresh ref (new1, new2, ...). Keep names for distinct people off each other's alias lists.
 
+Unnamed characters first recorded in the preceding group: c2
+The opening may continue a scene. If this chapter identifies a listed character by name, reuse that ref and give the name. If it shows that two listed refs are one person, use same_as with evidence from this chapter. Recency alone never establishes identity, even with a single ref. Keep distinct people separate.
+
 Rules:
 - Use only what this chapter's text and the lists above say. You may know this book: ignore everything you know about it beyond them. Never state a name, identity, relationship or fact that they have not shown by the end of this chapter.
 - characters: every named character who appears, speaks or is described in this chapter. Include an unnamed character only if they matter to what happens; leave out bystanders and crowds (a secretary, passers-by, people in the street) and people only mentioned in passing.

@@ -203,16 +203,35 @@ mod tests {
     }
 
     #[test]
-    fn description_context_omits_empty_section() {
-        let first = chapter("", &["Her guide waited."]);
+    fn recent_descriptions_expire_after_an_empty_group() {
         let reply = json!({ "characters": [character("new1", "guide", None, None, "Her guide waited.")] });
-        let second = ChapterText { number: 2, ..chapter("A still harbour", &[REPEATED; 10]) };
-        let (mut ordinary, mut groups) = (Roster::new(), Roster::for_groups());
-        for roster in [&mut ordinary, &mut groups] {
-            assert!(check(roster, &first, &reply).rejected.is_empty());
-            assert_eq!(roster.listed(&second), ["c1"]);
-        }
-        assert_eq!(prompt(&groups, &second), prompt(&ordinary, &second));
+        let third = ChapterText { number: 3, ..chapter("A still harbour", &[REPEATED; 10]) };
+        let prompts = |mut roster: Roster, introduction_group| {
+            for number in 1..=2 {
+                let group = ChapterText { number, ..chapter("", &["Her guide waited."]) };
+                let empty = json!({});
+                let reply = if number == introduction_group { &reply } else { &empty };
+                assert!(check(&mut roster, &group, reply).rejected.is_empty());
+            }
+            assert_eq!(roster.listed(&third), ["c1"]);
+            let first_call = prompt(&roster, &third);
+            assert!(check(&mut roster, &third, &json!({})).rejected.is_empty());
+            (first_call, reveal_prompt(&roster, &third))
+        };
+        let (recent, recent_reveal) = prompts(Roster::for_groups(), 2);
+        let (older, older_reveal) = prompts(Roster::for_groups(), 1);
+        let (ordinary, _) = prompts(Roster::new(), 2);
+        let hint = "\nUnnamed characters first recorded in the preceding group: c1\n\
+                    The opening may continue a scene. If this chapter identifies a listed character by name, reuse \
+                    that ref and give the name. If it shows that two listed refs are one person, use same_as with \
+                    evidence from this chapter. Recency alone never establishes identity, even with a single ref. \
+                    Keep distinct people separate.\n";
+        assert!(recent.contains(hint));
+        assert_eq!(recent.replacen(hint, "", 1), older);
+        assert_eq!(older, ordinary);
+        assert!(!recent.contains("Earlier descriptions"));
+        assert_eq!(recent_reveal, older_reveal);
+        assert!(!recent_reveal.contains("Unnamed characters first recorded"));
     }
 
     fn capture() -> Capture {
@@ -301,6 +320,12 @@ mod tests {
                 let has_clue = [2, 4, 6].contains(&index);
                 assert_eq!(prompt.contains("Earlier descriptions"), has_clue, "request {index}");
                 assert_eq!(prompt.contains("\nc2 | c1\n"), has_clue, "request {index}");
+                assert_eq!(
+                    prompt.contains("Unnamed characters first recorded in the preceding group: c2\n"),
+                    index == 2,
+                    "request {index}"
+                );
+                assert_eq!(prompt.contains("Unnamed characters first recorded"), index == 2, "request {index}");
                 if has_clue {
                     assert!(!prompt.contains(ADA_WITH_GUIDE), "request {index} repeated earlier prose");
                 }
