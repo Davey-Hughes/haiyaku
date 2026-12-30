@@ -65,6 +65,71 @@ pub fn outlined_book(dir: &Path, name: &str, entries: &str, body: &str) -> PathB
     write_book(dir, name, None, Some(&nav), &document)
 }
 
+pub const LANTERN_QUOTE: &str = "Ada Marsh lights a lantern.";
+pub const BRIDGE_QUOTE: &str = "Ada Quinn crosses the bridge.";
+pub const FRIEND_QUOTE: &str = "Ada Marsh and Ada Quinn were friends.";
+pub const REVERSAL_QUOTE: &str = "They had never been friends at all.";
+
+pub fn single_chapter(dir: &Path, blocks: usize) -> PathBuf {
+    single_chapter_with_ending(dir, blocks, "The bell rings.")
+}
+
+pub fn single_chapter_with_ending(dir: &Path, blocks: usize, ending: &str) -> PathBuf {
+    outlined_book(dir, "lantern.epub", LANTERN_ENTRY, &lantern_body(blocks, ending))
+}
+
+const LANTERN_ENTRY: &str = r##"<li><a href="../plays.xhtml#lantern">Lantern</a></li>"##;
+
+fn lantern_body(blocks: usize, ending: &str) -> String {
+    let mut body = String::from(r#"<h2 id="lantern">Lantern</h2>"#);
+    for block in 1..blocks {
+        let text = match block {
+            1 => LANTERN_QUOTE,
+            2 => BRIDGE_QUOTE,
+            3 => FRIEND_QUOTE,
+            11 => REVERSAL_QUOTE,
+            last if last + 1 == blocks => ending,
+            _ => "The wind blows.",
+        };
+        body.push_str(&format!("<p>{text}</p>"));
+    }
+    body
+}
+
+/// Lantern and Landing each have 21 blocks, starting at 0 and 21.
+pub fn two_long_stories(dir: &Path) -> PathBuf {
+    outlined_book(
+        dir,
+        "coast.epub",
+        &format!(r##"{LANTERN_ENTRY}<li><a href="../plays.xhtml#landing">Landing</a></li>"##),
+        &format!(
+            r#"{}<h2 id="landing">Landing</h2><p>{BRIDGE_QUOTE}</p><p>{LANTERN_QUOTE}</p>{}"#,
+            lantern_body(21, "The bell rings."),
+            "<p>The water rises.</p>".repeat(18)
+        ),
+    )
+}
+
+/// The kept chapter starts with six blocks and skips an empty spine document.
+pub fn split_chapter(dir: &Path, last_blocks: usize) -> PathBuf {
+    let nav = r##"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+      <body><nav epub:type="toc"><ol>
+      <li><a href="../plays.xhtml#prefix">Prefix</a></li>
+      <li><a href="../plays.xhtml#lantern">Lantern</a></li>
+      </ol></nav></body></html>"##;
+    let first = format!(
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><h2 id="prefix">Prefix</h2>
+        <h2 id="lantern">Lantern</h2>{}</body></html>"#,
+        "<p>The wind blows.</p>".repeat(5)
+    );
+    let empty = r#"<html xmlns="http://www.w3.org/1999/xhtml"><body></body></html>"#;
+    let last = format!(
+        r#"<html xmlns="http://www.w3.org/1999/xhtml"><body>{}</body></html>"#,
+        "<p>The bell rings.</p>".repeat(last_blocks)
+    );
+    write_spine(dir, "split.epub", None, Some(nav), &[("plays", &first), ("empty", empty), ("last", &last)])
+}
+
 pub fn plays_with_both_tables(dir: &Path, usable_ncx: bool) -> PathBuf {
     let ncx =
         if usable_ncx { NCX.replace(">Island<", ">The Island<") } else { NCX.replace("../plays.xhtml", "other.xhtml") };
@@ -92,17 +157,26 @@ fn write_plays(dir: &Path, name: &str, ncx: Option<&str>, nav: Option<&str>, bro
 }
 
 fn write_book(dir: &Path, name: &str, ncx: Option<&str>, nav: Option<&str>, document: &str) -> PathBuf {
+    write_spine(dir, name, ncx, nav, &[("plays", document)])
+}
+
+fn write_spine(dir: &Path, name: &str, ncx: Option<&str>, nav: Option<&str>, documents: &[(&str, &str)]) -> PathBuf {
     let ncx_item = ncx.map_or("", |_| r#"<item id="ncx" href="nav/toc.ncx" media-type="application/x-dtbncx+xml"/>"#);
     let nav_item = nav
         .map_or("", |_| r#"<item id="nav" href="nav/nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>"#);
     let spine_toc = ncx.map_or("", |_| r#" toc="ncx""#);
+    let manifest: String = documents
+        .iter()
+        .map(|(id, _)| format!(r#"<item id="{id}" href="{id}.xhtml" media-type="application/xhtml+xml"/>"#))
+        .collect();
+    let spine: String = documents.iter().map(|(id, _)| format!(r#"<itemref idref="{id}"/>"#)).collect();
     let package = format!(
         r#"<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/"
             version="3.0" unique-identifier="book-id">
           <metadata><dc:identifier id="book-id">urn:example:plays</dc:identifier>
             <dc:title>Two Plays</dc:title><dc:language>en</dc:language></metadata>
-          <manifest><item id="plays" href="plays.xhtml" media-type="application/xhtml+xml"/>{ncx_item}{nav_item}</manifest>
-          <spine{spine_toc}><itemref idref="plays"/></spine>
+          <manifest>{manifest}{ncx_item}{nav_item}</manifest>
+          <spine{spine_toc}>{spine}</spine>
         </package>"#
     );
     let path = dir.join(name);
@@ -111,7 +185,6 @@ fn write_book(dir: &Path, name: &str, ncx: Option<&str>, nav: Option<&str>, docu
         ("mimetype", Some("application/epub+zip")),
         ("META-INF/container.xml", Some(CONTAINER)),
         ("content.opf", Some(package.as_str())),
-        ("plays.xhtml", Some(document)),
         ("nav/toc.ncx", ncx),
         ("nav/nav.xhtml", nav),
     ];
@@ -121,6 +194,14 @@ fn write_book(dir: &Path, name: &str, ncx: Option<&str>, nav: Option<&str>, docu
                 .unwrap();
             zip.write_all(text.as_bytes()).unwrap();
         }
+    }
+    for (id, text) in documents {
+        zip.start_file(
+            format!("{id}.xhtml"),
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
     }
     zip.finish().unwrap();
     path

@@ -1,13 +1,15 @@
-//! The cast at a reader's position: the fold of what the database holds for the chapters the reader has
-//! finished, in the book alone or with the books before it in a reading order of its series. [`fold_series`]
-//! folds a series by chapter number instead, over logs and links passed in.
+//! The cast at a reader's position: the fold of finished chapters or the available provisional groups,
+//! in the book alone or with the books before it in a series reading order. [`fold_series`] folds a series
+//! by chapter number instead, over logs and links passed in.
 
 use rusqlite::Connection;
 
 use crate::fold::{Cast, Folder};
 use crate::log::{BookLog, Event};
+use crate::provisional::{GROUP_SIZE, offset, scope_ids};
 use crate::store::{
-    Link, Tap, document_cut_in_snapshot, in_snapshot, read_events, read_links, read_series, story_in_snapshot,
+    Link, Tap, document_cut_in_snapshot, in_snapshot, read_events, read_links, read_provisional_in, read_series,
+    story_in_snapshot,
 };
 use crate::{Error, Result};
 
@@ -48,29 +50,51 @@ pub fn cast_at(conn: &Connection, book: &str, document: &str, scope: &Scope) -> 
     // events, and where the new chapters start later that shows chapters the reader has not read.
     in_snapshot(conn, |conn| {
         let (key, finished) = document_cut_in_snapshot(conn, book, document)?;
-        cast_in_snapshot(conn, &key, finished, scope)
+        cast_in_snapshot(conn, &key, finished, scope, None)
     })
 }
 
 /// Resolves an exact collection tap and folds its cast in the same database snapshot.
 ///
-/// Uncovered blocks return `Ok(None)`. In the first chapter of a stored story, the cast has no local
-/// facts; a series scope can still include the stories or books earlier in its order.
+/// Uncovered blocks return `Ok(None)`. The local cast uses finished chapters, or, in a single-chapter
+/// story with provisional data, the complete groups of ten blocks before the tap. Provisional characters
+/// have separate ids and all their chapter references are to chapter 1. Series scope still includes
+/// earlier members' finished logs; links to the current story take effect only after its chapter finishes.
 ///
 /// # Errors
 ///
 /// See [`crate::store::story_at`] for position errors and [`cast_at`] for series and fold errors.
+/// [`Error::Invalid`] also covers an inconsistent provisional stream.
 pub fn cast_at_block(conn: &Connection, tap: &Tap<'_>, scope: &Scope) -> Result<Option<Cast>> {
     in_snapshot(conn, |conn| {
-        let Some(story) = story_in_snapshot(conn, tap)? else { return Ok(None) };
-        cast_in_snapshot(conn, &story.key, story.finished, scope).map(Some)
+        let Some((story, layout, at)) = story_in_snapshot(conn, tap)? else { return Ok(None) };
+        let mut provisional = read_provisional_in(conn, &layout)?;
+        let local = if let Some(data) = &mut provisional {
+            let groups = offset(&layout, &at)? / GROUP_SIZE;
+            let end = data.events.partition_point(|event| event.chapter as usize <= groups);
+            let events = &mut data.events[..end];
+            for event in events.iter_mut() {
+                scope_ids(&mut event.body);
+                event.chapter = 1;
+            }
+            Some(&*events)
+        } else {
+            None
+        };
+        cast_in_snapshot(conn, &story.key, story.finished, scope, local).map(Some)
     })
 }
 
-fn cast_in_snapshot(conn: &Connection, book: &str, finished: u32, scope: &Scope) -> Result<Cast> {
+fn cast_in_snapshot(
+    conn: &Connection,
+    book: &str,
+    finished: u32,
+    scope: &Scope,
+    local: Option<&[Event]>,
+) -> Result<Cast> {
     let mut folder = Folder::new();
-    match scope {
-        Scope::Book => fold_in(&mut folder, conn, book, Some(finished), &[])?,
+    let links = match scope {
+        Scope::Book => Vec::new(),
         Scope::Series { series, order } => {
             let stored = read_series(conn, series)?;
             let order = match order {
@@ -91,10 +115,21 @@ fn cast_in_snapshot(conn: &Connection, book: &str, finished: u32, scope: &Scope)
             for earlier in &order.books[..place] {
                 fold_in(&mut folder, conn, earlier, None, &links)?;
             }
-            fold_in(&mut folder, conn, book, Some(finished), &links)?;
+            links
+        }
+    };
+    if let Some(events) = local {
+        fold_next(&mut folder, book, events, None, &[]);
+    } else {
+        fold_in(&mut folder, conn, book, Some(finished), &links)?;
+    }
+    let mut cast = folder.finish();
+    if local.is_some() {
+        for character in cast.characters.iter_mut().filter(|character| character.key.book == book) {
+            character.aliases.retain(|name| name.rank() > 0);
         }
     }
-    Ok(folder.finish())
+    Ok(cast)
 }
 
 /// Folds in the next book of the reading from the database: see [`fold_next`].

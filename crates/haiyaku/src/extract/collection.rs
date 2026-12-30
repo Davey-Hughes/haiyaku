@@ -4,12 +4,14 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
+use super::provisional::{GroupProgress, groups};
 use super::run::{extract_chapters, record};
 use crate::book::{Book, ChapterText, PlacedBlock};
 use crate::collections::{BatchReport, ResolvedChapter, Selection};
 use crate::llm::Backend;
 use crate::log::{Chapter, Position};
-use crate::store::{require_foreign_keys, story_key, write_selected_story};
+use crate::provisional::group_count;
+use crate::store::{require_foreign_keys, schema_version, story_key, write_selected_story};
 use crate::{Error, Result};
 
 /// Options for extracting a checked collection selection.
@@ -34,18 +36,11 @@ pub enum Progress<'a> {
     Skipped { id: &'a str },
 }
 
-/// Extract a checked selection, committing each ready story independently.
-///
-/// The full draft is checked against the library before calls and in each story's write
-/// transaction. Stories skipped at preflight make no calls; a concurrent commit may
-/// cause a skip after some work. `progress` reports each committed or skipped id even if
-/// a later story fails. On success, `ready` lists the stories this run committed and
-/// `skipped` includes both preflight skips and skips after concurrent commits.
+/// Extract a checked selection with ordinary chapter and story progress.
 ///
 /// # Errors
 ///
-/// Returns an error for a library conflict, backend failure or I/O failure. The connection
-/// must be migrated, outside a transaction and have foreign keys enabled.
+/// See [`extract_selection_with_groups`].
 pub fn extract_selection(
     conn: &mut Connection,
     selection: &Selection<'_>,
@@ -53,15 +48,54 @@ pub fn extract_selection(
     options: &BatchOptions<'_>,
     progress: &mut dyn FnMut(Progress<'_>),
 ) -> Result<BatchReport> {
+    extract_selection_with_groups(conn, selection, backend, options, progress, &mut |_| {})
+}
+
+/// Extract a checked selection, committing each ready story independently.
+///
+/// After ordinary chapters, a story with one kept chapter gets an independent
+/// provisional extraction. `on_group` reports its completed groups before the
+/// story commits. The full draft is checked against the library before calls
+/// and in each story's write transaction. Stories skipped at preflight make no
+/// calls; a concurrent commit may cause a skip after some work. `progress`
+/// reports each committed or skipped id even if a later story fails. On
+/// success, `ready` lists the stories this run committed and `skipped` includes
+/// both preflight skips and skips after concurrent commits.
+///
+/// # Errors
+///
+/// Returns an error for a library conflict, backend failure or I/O failure.
+/// The connection must have schema version 3 or later, be outside a
+/// transaction and have foreign keys enabled. If any ready story needs
+/// provisional groups, a version 3 library is rejected before any calls.
+/// Run [`crate::store::migrate`] to upgrade it.
+pub fn extract_selection_with_groups(
+    conn: &mut Connection,
+    selection: &Selection<'_>,
+    backend: &dyn Backend,
+    options: &BatchOptions<'_>,
+    progress: &mut dyn FnMut(Progress<'_>),
+    on_group: &mut dyn FnMut(GroupProgress<'_>),
+) -> Result<BatchReport> {
     if !conn.is_autocommit() {
         return Err(Error::Invalid("collection extraction needs a connection outside a transaction".into()));
     }
     require_foreign_keys(conn)?;
     let initial = selection.preflight(conn, options.replace)?;
     initial.require_compatible()?;
+    let book = selection.editor().book();
+    if schema_version(conn)?.unwrap_or(0) < 4
+        && selection.stories().iter().any(|story| {
+            initial.ready.contains(&story.id)
+                && matches!(story.chapters.as_slice(), [chapter] if group_count(chapter.range.blocks(book).count()) > 0)
+        })
+    {
+        return Err(Error::Invalid(
+            "provisional extraction requires schema version 4; run store::migrate first".into(),
+        ));
+    }
     let mut report =
         BatchReport { unselected_title_changes: initial.unselected_title_changes, ..BatchReport::default() };
-    let book = selection.editor().book();
     let spine = selection.spine()?;
     for story in selection.stories() {
         if initial.skipped.contains(&story.id) {
@@ -83,8 +117,12 @@ pub fn extract_selection(
             Error::Model(cause) => Error::Model(format!("story {:?}: {cause}", story.id)),
             other => other,
         })?;
+        let provisional = match chapters.as_slice() {
+            [chapter] => groups(&key, &story.id, chapter, backend, options.cache, on_group)?,
+            _ => None,
+        };
         let layout = selection.layout(story, spine.clone());
-        if write_selected_story(conn, selection, &layout, &log, options.replace)? {
+        if write_selected_story(conn, selection, &layout, &log, options.replace, provisional.as_ref())? {
             report.ready.push(story.id.clone());
             progress(Progress::Completed { id: &story.id });
         } else {

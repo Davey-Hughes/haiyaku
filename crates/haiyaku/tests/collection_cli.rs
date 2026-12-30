@@ -32,6 +32,154 @@ fn assert_success(output: &Output) {
 }
 
 #[test]
+fn collection_reports_ready_groups_and_keeps_show_ordinary() -> haiyaku::Result<()> {
+    use common::collection::{BRIDGE_QUOTE, LANTERN_QUOTE, two_long_stories};
+    use haiyaku::store::{read_book, story_key};
+    use serde_json::{Value, json};
+
+    let dir = TempDir::new()?;
+    let epub = two_long_stories(dir.path());
+    let editor = Editor::open(&epub)?;
+    let mut draft = editor.propose();
+    let lantern = draft.stories[0].id.clone();
+    let landing = draft.stories[1].id.clone();
+    draft.apply(Edit::Accept { id: lantern.clone() })?;
+    let path = dir.path().join("works.toml");
+    let mut lantern_only = draft.clone();
+    lantern_only.stories.truncate(1);
+    fs::write(&path, lantern_only.to_toml()?)?;
+    let check = collection(&epub).arg("--check").arg(&path).output()?;
+    assert_success(&check);
+    let check_stdout = stdout(&check);
+    assert!(check_stdout.contains("Estimated model calls: 6"), "{check_stdout}");
+    assert!(check_stdout.contains("Provisional calls: 4"), "{check_stdout}");
+
+    draft.apply(Edit::Accept { id: landing.clone() })?;
+    fs::write(path, draft.to_toml()?)?;
+    let db = dir.path().join("library.db");
+    let cache = dir.path().join("cache");
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_haiyaku"));
+        cmd.env_clear().current_dir(dir.path()).arg("--db").arg(&db);
+        cmd
+    };
+    let run = |args: &[&str]| command().env("XDG_CACHE_HOME", &cache).args(args).output().unwrap();
+    let recorded = |name: &str, replies: &[Value]| -> haiyaku::Result<()> {
+        let path = dir.path().join(name);
+        fs::create_dir(&path)?;
+        for (i, reply) in replies.iter().enumerate() {
+            fs::write(path.join(format!("{i:03}.json")), reply.to_string())?;
+        }
+        Ok(())
+    };
+    recorded("landing", &[(); 6].map(|()| json!({})))?;
+    assert_success(&run(&[
+        "extract",
+        "coast.epub",
+        "--collection",
+        "works.toml",
+        "--story",
+        &landing,
+        "--no-cache",
+        "--backend",
+        "replay:landing",
+    ]));
+
+    let intro = |given, surname, evidence| {
+        json!({"characters": [{"ref": "new1", "name": common::epub::name(&format!("{given} {surname}"),
+                Some(given), Some(surname), None, None), "aliases": [], "evidence": evidence}]})
+    };
+    recorded(
+        "lantern",
+        &[
+            intro("Ada", "Marsh", LANTERN_QUOTE),
+            json!({}),
+            intro("Ada", "Quinn", BRIDGE_QUOTE),
+            json!({}),
+            json!({}),
+            json!({}),
+        ],
+    )?;
+    let extract =
+        run(&["extract", "coast.epub", "--collection", "works.toml", "--all-stories", "--backend", "replay:lantern"]);
+    assert_success(&extract);
+    let extract_stderr = String::from_utf8_lossy(&extract.stderr);
+    assert!(extract_stderr.contains("Ready: 6 model calls (4 provisional"), "{extract_stderr}");
+    assert!(extract_stderr.contains(&format!("Skipped {landing}: already extracted")), "{extract_stderr}");
+    assert!(
+        extract_stderr.contains(&format!("{lantern}: group 1, blocks 0..10: 0.0 s, 1 kept, 0 rejected, cost unknown")),
+        "{extract_stderr}"
+    );
+    assert!(extract_stderr.contains("group 2, blocks 10..20"), "{extract_stderr}");
+
+    let file = &editor.book().sha256;
+    let key = story_key(file, &lantern)?;
+    let conn = rusqlite::Connection::open(&db)?;
+    assert_eq!(read_book(&conn, &key)?.chapters[0].cost_usd, None);
+    let story_cache = cache.join("haiyaku").join(key.as_str());
+    // Replay has no cost metadata. Supply recorded cache costs for the chapter and first group only.
+    for (replies, cost) in
+        [(story_cache.join("replies"), 0.125), (story_cache.join("provisional/v1-10/1/replies"), 0.25)]
+    {
+        assert_eq!(fs::read_dir(&replies)?.count(), 2);
+        for entry in fs::read_dir(&replies)? {
+            let path = entry?.path();
+            let mut reply: Value = serde_json::from_slice(&fs::read(&path)?).unwrap();
+            reply["cost_usd"] = json!(cost);
+            fs::write(path, reply.to_string())?;
+        }
+    }
+    let refresh = run(&[
+        "extract",
+        "coast.epub",
+        "--collection",
+        "works.toml",
+        "--story",
+        &lantern,
+        "--replace",
+        "--backend",
+        "replay:lantern",
+    ]);
+    assert_success(&refresh);
+    let stderr = String::from_utf8_lossy(&refresh.stderr);
+    assert!(stderr.lines().any(|line| line.contains("(entry 1)") && line.ends_with("$0.2500")), "{stderr}");
+    assert!(stderr.lines().any(|line| line.contains("group 1") && line.ends_with("$0.5000")), "{stderr}");
+    assert!(stderr.lines().any(|line| line.contains("group 2") && line.ends_with("cost unknown")), "{stderr}");
+    assert_eq!(read_book(&conn, &key)?.chapters[0].cost_usd, Some(0.25));
+
+    let skipped = command()
+        .args([
+            "extract",
+            "coast.epub",
+            "--collection",
+            "works.toml",
+            "--all-stories",
+            "--backend",
+            "replay:unavailable",
+        ])
+        .output()?;
+    assert_success(&skipped);
+    let stderr = String::from_utf8_lossy(&skipped.stderr);
+    assert_eq!(stderr.lines().filter(|line| line.starts_with("Skipped ")).count(), 2, "{stderr}");
+    assert!(!stderr.contains("Ready:"), "{stderr}");
+
+    let at_zero = run(&["show", "coast.epub", "--story", &lantern, "--at", "0"]);
+    assert_success(&at_zero);
+    assert!(!stdout(&at_zero).contains("Ada"), "{}", stdout(&at_zero));
+    let at_one = run(&["show", "coast.epub", "--story", &lantern, "--at", "1"]);
+    assert_success(&at_one);
+    assert!(stdout(&at_one).contains("Ada Marsh"), "{}", stdout(&at_one));
+    assert!(!stdout(&at_one).contains("Ada Quinn"), "{}", stdout(&at_one));
+    let html = run(&["show", "coast.epub", "--story", &lantern, "--html", "lantern.html"]);
+    assert_success(&html);
+    let html = fs::read_to_string(dir.path().join("lantern.html"))?;
+    assert!(html.contains("Ada Marsh"));
+    assert!(!html.contains("Ada Quinn"));
+    assert!(!html.contains("group 2"));
+    Ok(())
+}
+
+#[test]
 fn stories_follow_the_selected_order() -> haiyaku::Result<()> {
     use haiyaku::store::{read_links, read_series, sha256_file, story_key};
     use serde_json::{Value, json};
@@ -602,6 +750,7 @@ fn assert_report(output: &str, report: &Report) {
         assert!(output.contains(&issue.message), "{output}");
     }
     assert!(output.contains(&format!("Estimated model calls: {}", report.estimated_calls)), "{output}");
+    assert!(output.contains(&format!("Provisional calls: {}", report.provisional_calls())), "{output}");
 }
 
 fn range(extent: Option<&Extent>) -> String {

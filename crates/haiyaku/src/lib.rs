@@ -1,8 +1,9 @@
 //! haiyaku (配役, "the cast") stores what happens to a book's characters as a log of events in SQLite, and
-//! answers who they are and how they relate as of the chapter a reader has reached, so that nothing from later
-//! in the book shows; given a passage, it says which of those characters the passage names. It opens no database
-//! of its own: every function that reads or writes one takes the caller's [`rusqlite::Connection`], and its
-//! tables, all named `haiyaku_...`, live beside the caller's own.
+//! answers who they are and how they relate at the reader's cutoff: finished chapters, or finished block groups
+//! at a precise tap in a single-chapter collection story with provisional data. Given a passage, it says which
+//! of those characters the passage names. It opens no database of its own: every function that reads or writes
+//! one takes the caller's [`rusqlite::Connection`], and its tables, all named `haiyaku_...`, live beside the
+//! caller's own.
 
 #[cfg(any(feature = "extract", feature = "collections"))]
 pub mod book;
@@ -19,6 +20,7 @@ pub mod link;
 pub mod llm;
 pub mod log;
 pub mod lookup;
+mod provisional;
 pub mod store;
 mod words;
 

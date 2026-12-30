@@ -5,9 +5,10 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-use super::book::{check_hash, check_log, is_stored, write_log};
-use super::{in_snapshot, require_foreign_keys, schema_version, sidecar::hex};
+use super::book::{check_hash, check_log, is_stored, replace_log, write_log};
+use super::{in_snapshot, provisional, require_foreign_keys, schema_version, sidecar::hex};
 use crate::log::{BookLog, Position};
+use crate::provisional::Provisional;
 use crate::{Error, Result};
 
 pub(crate) const BLOCK_VERSION: u32 = 1;
@@ -107,10 +108,10 @@ pub fn read_layout(conn: &Connection, file: &str) -> Result<Vec<StoryLayout>> {
 /// [`Error::Invalid`] for a bad hash, version, block or inconsistent layout;
 /// [`Error::Sqlite`] if the database cannot be read.
 pub fn story_at(conn: &Connection, tap: &Tap<'_>) -> Result<Option<StoryAt>> {
-    in_snapshot(conn, |conn| story_in_snapshot(conn, tap))
+    in_snapshot(conn, |conn| Ok(story_in_snapshot(conn, tap)?.map(|(story, _, _)| story)))
 }
 
-pub(crate) fn story_in_snapshot(conn: &Connection, tap: &Tap<'_>) -> Result<Option<StoryAt>> {
+pub(crate) fn story_in_snapshot(conn: &Connection, tap: &Tap<'_>) -> Result<Option<(StoryAt, StoryLayout, Position)>> {
     check_hash(tap.file)?;
     if tap.version != BLOCK_VERSION {
         return Err(Error::Invalid(format!("unsupported block version {}", tap.version)));
@@ -130,10 +131,11 @@ pub(crate) fn story_in_snapshot(conn: &Connection, tap: &Tap<'_>) -> Result<Opti
     }
     let at = Position { document, block: tap.block };
     let stories = read_stories(conn, tap.file, version, &spine)?;
-    let Some(story) = covering_story(&stories, &at, &at) else { return Ok(None) };
+    let Some(story) = stories.into_iter().find(|story| story.covers(&at, &at)) else { return Ok(None) };
     let key = story_key(tap.file, &story.id)?;
     let title = conn.query_row("SELECT title FROM main.haiyaku_book WHERE sha256 = ?1", [&key], |row| row.get(0))?;
-    Ok(Some(StoryAt { id: story.id.clone(), key, title, finished: finished_at(story, &at) }))
+    let resolved = StoryAt { id: story.id.clone(), key, title, finished: finished_at(&story, &at) };
+    Ok(Some((resolved, story, at)))
 }
 
 /// Resolves a legacy document lookup in a collection. Only a standalone id may fall through to the old
@@ -154,7 +156,7 @@ pub(super) fn collection_document_cut(conn: &Connection, book: &str, document: &
     let first = Position { document, block: 0 };
     let last = Position { document, block: blocks.checked_sub(1).ok_or_else(missing)? };
     let stories = read_stories(conn, file, version, &spine)?;
-    let story = covering_story(&stories, &first, &last).ok_or_else(missing)?;
+    let story = stories.iter().find(|story| story.covers(&first, &last)).ok_or_else(missing)?;
     let key = story_key(file, &story.id)?;
     let finished = finished_at(story, &first);
     if finished != finished_at(story, &last) || (source.is_some() && key != book) {
@@ -165,13 +167,6 @@ pub(super) fn collection_document_cut(conn: &Connection, book: &str, document: &
 
 fn document_extent(spine: &[SpineLayout], path: &str) -> Option<(u32, u32)> {
     (0u32..).zip(spine).find_map(|(ordinal, document)| (document.path == path).then_some((ordinal, document.blocks)))
-}
-
-// A story is contiguous, so covering both ends covers every intervening block.
-fn covering_story<'a>(stories: &'a [StoryLayout], first: &Position, last: &Position) -> Option<&'a StoryLayout> {
-    stories.iter().find(|story| {
-        coordinates(&story.chapter_starts[0]) <= coordinates(first) && coordinates(last) < coordinates(&story.end)
-    })
 }
 
 fn finished_at(story: &StoryLayout, at: &Position) -> u32 {
@@ -195,11 +190,14 @@ pub(super) fn layout_for_log(conn: &Connection, book: &str) -> Result<Option<Sto
 }
 
 impl StoryLayout {
+    // A story is contiguous, so covering both ends covers every intervening block.
+    fn covers(&self, first: &Position, last: &Position) -> bool {
+        coordinates(&self.chapter_starts[0]) <= coordinates(first) && coordinates(last) < coordinates(&self.end)
+    }
+
     /// The one-based chapter that contains an evidence block, if this story covers it.
     pub(super) fn chapter_at(&self, at: &Position) -> Option<u32> {
-        covering_story(std::slice::from_ref(self), at, at)
-            .filter(|story| has_block(story, at))
-            .map(|story| finished_at(story, at) + 1)
+        (self.covers(at, at) && has_block(self, at)).then(|| finished_at(self, at) + 1)
     }
 }
 
@@ -207,7 +205,8 @@ impl StoryLayout {
 ///
 /// A story's boundaries and the file's spine cannot change once stored.
 /// Identical logs are left alone. With `replace`, a changed log keeps its
-/// place in reading orders and loses links to or from it.
+/// place in reading orders and loses links to or from it, along with any
+/// provisional stream stored for that story.
 ///
 /// # Errors
 ///
@@ -218,7 +217,7 @@ impl StoryLayout {
 pub fn write_story(conn: &mut Connection, layout: &StoryLayout, log: &BookLog, replace: bool) -> Result<()> {
     require_foreign_keys(conn)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    write_story_in(&tx, layout, log, replace)?;
+    write_story_in(&tx, layout, log, replace, None)?;
     tx.commit()?;
     Ok(())
 }
@@ -232,20 +231,27 @@ pub(crate) fn write_selected_story(
     layout: &StoryLayout,
     log: &BookLog,
     replace: bool,
+    groups: Option<&Provisional>,
 ) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let report = selection.preflight_in(&tx, replace)?;
     report.require_compatible()?;
     let write = !report.skipped.contains(&layout.id);
     if write {
-        write_story_in(&tx, layout, log, replace)?;
+        write_story_in(&tx, layout, log, replace, groups)?;
     }
     tx.commit()?;
     Ok(write)
 }
 
 /// Checks and writes a story in the caller's immediate transaction with foreign keys on.
-pub(super) fn write_story_in(conn: &Connection, layout: &StoryLayout, log: &BookLog, replace: bool) -> Result<()> {
+pub(super) fn write_story_in(
+    conn: &Connection,
+    layout: &StoryLayout,
+    log: &BookLog,
+    replace: bool,
+    groups: Option<&Provisional>,
+) -> Result<()> {
     check_story(layout, log)?;
     let key = &log.book.sha256;
     if has_book(conn, &layout.file)? {
@@ -274,13 +280,17 @@ pub(super) fn write_story_in(conn: &Connection, layout: &StoryLayout, log: &Book
             }
         }
         if same_story {
-            if replace {
-                return write_log(conn, log);
+            let same_log = is_stored(conn, log)?;
+            if !same_log {
+                if !replace {
+                    return Err(Error::Invalid(format!("replacing story {:?} requires replace", layout.id)));
+                }
+                replace_log(conn, log)?;
             }
-            if is_stored(conn, log)? {
-                return Ok(());
+            if !same_log || groups.is_some() {
+                provisional::replace_in(conn, layout, groups)?;
             }
-            return Err(Error::Invalid(format!("replacing story {:?} requires replace", layout.id)));
+            return Ok(());
         }
     }
     if key == &layout.file || has_book(conn, key)? || read_block_version(conn, key)?.is_some() {
@@ -290,7 +300,8 @@ pub(super) fn write_story_in(conn: &Connection, layout: &StoryLayout, log: &Book
         insert_spine(conn, layout)?;
     }
     write_log(conn, log)?;
-    insert_story(conn, layout, log)
+    insert_story(conn, layout, log)?;
+    provisional::replace_in(conn, layout, groups)
 }
 
 /// Check that `hash` does not identify a collection EPUB or one of its story logs.

@@ -120,7 +120,8 @@ fn print_report(report: &Report) -> Result<(), Failure> {
         let stories = if count == 1 { "story" } else { "stories" };
         say(&format!("Error Overlap: {message} Review its boundaries ({count} affected {stories})."))?;
     }
-    say(&format!("Estimated model calls: {} (before retries and cache hits)", report.estimated_calls))
+    say(&format!("Estimated model calls: {} (before retries and cache hits)", report.estimated_calls))?;
+    say(&format!("Provisional calls: {}", report.provisional_calls()))
 }
 
 fn range(extent: Option<&Extent>) -> String {

@@ -1,9 +1,8 @@
 //! The reply cache every model call goes through: a reply is kept under the hash of everything that shapes it,
 //! so that a run started again asks no model what an earlier run was told.
 
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::{fmt, fs, io};
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,11 +31,12 @@ pub(crate) fn answer(
 ) -> Result<Reply> {
     let Some(cache) = cache else { return call_twice(backend, request, what, fits) };
     let key = key(backend, request, schema_text);
-    if let Some(reply) = cache.reply(&key)?.filter(|reply| fits(&reply.json)) {
+    let cached = cache.reply(&key).map_err(|error| cache.io_error(error, what, "read cached reply"))?;
+    if let Some(reply) = cached.filter(|reply| fits(&reply.json)) {
         return Ok(reply);
     }
     let reply = call_twice(backend, request, what, fits)?;
-    cache.put_reply(&key, &reply)?;
+    cache.put_reply(&key, &reply).map_err(|error| cache.io_error(error, what, "write cached reply"))?;
     Ok(reply)
 }
 
@@ -77,12 +77,29 @@ fn key(backend: &dyn Backend, request: &Request<'_>, schema_text: &str) -> Strin
 #[derive(Debug)]
 pub(crate) struct Cache {
     book: PathBuf,
+    label_io_errors: bool,
 }
 
 impl Cache {
     /// The cache of the book whose SHA-256 is `sha256`, in the cache directory `dir`.
     pub(crate) fn new(dir: &Path, sha256: &str) -> Cache {
-        Cache { book: dir.join(sha256) }
+        Cache { book: dir.join(sha256), label_io_errors: false }
+    }
+
+    /// Group cache errors need the story, block range and call; ordinary callers retain their original errors.
+    #[cfg(feature = "collections")]
+    pub(super) fn with_io_context(mut self) -> Self {
+        self.label_io_errors = true;
+        self
+    }
+
+    pub(super) fn io_error(&self, error: Error, what: &str, operation: &'static str) -> Error {
+        match error {
+            Error::Io(source) if self.label_io_errors => {
+                Error::Io(io::Error::new(source.kind(), CacheIo { what: what.into(), operation, source }))
+            }
+            other => other,
+        }
     }
 
     /// The book's directory, `<cache dir>/<book sha256>/`, where extraction keeps files of its own beside the
@@ -99,7 +116,7 @@ impl Cache {
     fn reply(&self, key: &str) -> Result<Option<Reply>> {
         let bytes = match fs::read(self.reply_path(key)) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         // A file that is no reply, cut short or edited by hand, costs one call: the reply to it is written over it.
@@ -110,6 +127,25 @@ impl Cache {
         let kept =
             json!({ "raw": reply.raw, "json": reply.json, "seconds": reply.seconds, "cost_usd": reply.cost_usd });
         replace(&self.reply_path(key), &kept.to_string())
+    }
+}
+
+#[derive(Debug)]
+struct CacheIo {
+    what: String,
+    operation: &'static str,
+    source: io::Error,
+}
+
+impl fmt::Display for CacheIo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}: {}", self.what, self.operation, self.source)
+    }
+}
+
+impl std::error::Error for CacheIo {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
     }
 }
 

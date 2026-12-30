@@ -5,6 +5,7 @@ use super::{
 };
 use crate::book::{Block, Book, NavEntry};
 use crate::log::Position;
+use crate::provisional::group_count;
 use crate::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,8 +90,16 @@ pub struct Report {
     pub stories: Vec<StoryReport>,
     pub gaps: Vec<Gap>,
     pub issues: Vec<Issue>,
-    /// Two calls per chapter of independently eligible stories, before retries and cache hits.
+    /// Ordinary and provisional calls for independently eligible stories, before retries and cache hits.
     pub estimated_calls: usize,
+}
+
+impl Report {
+    /// The extra calls for provisional groups included in [`Self::estimated_calls`].
+    pub fn provisional_calls(&self) -> usize {
+        let chapters = self.stories.iter().filter(|story| story.eligible).flat_map(kept_ranges).count();
+        self.estimated_calls.saturating_sub(two_calls(chapters))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -112,8 +121,10 @@ pub struct ResolvedStory {
 }
 
 impl ResolvedStory {
+    /// Two calls per kept chapter. This estimate excludes provisional calls.
+    #[deprecated(note = "use Selection::estimated_calls to include provisional calls")]
     pub fn estimated_calls(&self) -> usize {
-        2 * self.chapters.len()
+        two_calls(self.chapters.len())
     }
 }
 
@@ -127,6 +138,12 @@ pub struct Selection<'a> {
 }
 
 impl<'a> Selection<'a> {
+    /// Ordinary and provisional calls for a selected story, before retries and cache hits.
+    pub fn estimated_calls(&self, id: &str) -> Option<usize> {
+        let story = self.stories.iter().find(|story| story.id == id)?;
+        Some(self.editor.estimated_calls(story.chapters.iter().map(|chapter| &chapter.range)))
+    }
+
     pub fn editor(&self) -> &'a Editor {
         self.editor
     }
@@ -239,6 +256,24 @@ impl Editor {
     fn character_count(&self, range: &Extent) -> usize {
         range.blocks(self.book()).map(|(_, _, block)| block.text.chars().count()).sum()
     }
+
+    fn estimated_calls<'a>(&self, mut ranges: impl Iterator<Item = &'a Extent>) -> usize {
+        let Some(first) = ranges.next() else { return 0 };
+        let rest = ranges.count();
+        if rest == 0 { two_calls(1 + group_count(first.blocks(self.book()).count())) } else { two_calls(1 + rest) }
+    }
+}
+
+fn kept_ranges(story: &StoryReport) -> impl Iterator<Item = &Extent> {
+    story
+        .chapters
+        .iter()
+        .filter(|chapter| chapter.decision == Decision::Kept)
+        .filter_map(|chapter| chapter.range.as_ref())
+}
+
+fn two_calls(count: usize) -> usize {
+    count.checked_mul(2).expect("call estimate fits in usize")
 }
 
 struct Validation<'a> {
@@ -281,8 +316,9 @@ impl<'a> Validation<'a> {
             .stories
             .iter()
             .filter(|story| story.eligible)
-            .map(|story| 2 * story.chapters.iter().filter(|chapter| chapter.decision == Decision::Kept).count())
-            .sum();
+            .map(|story| editor.estimated_calls(kept_ranges(story)))
+            .try_fold(0usize, usize::checked_add)
+            .expect("total call estimate fits in usize");
         this
     }
 

@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use super::text::{locate_name, locate_surname};
 use crate::book::ChapterText;
-use crate::log::{Entity, EntityKind, Event, EventBody, Name, Position, RelationKind};
+use crate::log::{Entity, EntityKind, Event, EventBody, Name, Position, RelationKind, fact};
 use crate::words::reduce;
 
 /// What extraction knows of the book so far: the characters, their names, the merges, and every event kept.
@@ -15,6 +15,7 @@ pub struct Roster {
     events: Vec<Event>,
     /// In the order introduced, so the one at index `i` is `c{i + 1}`.
     characters: Vec<Character>,
+    list_all_survivors: bool,
 }
 
 /// A relation the roster holds ([`Roster::held`]), its ends the survivors of the ends it was stated with. For a
@@ -58,6 +59,11 @@ impl Roster {
         Roster::default()
     }
 
+    #[cfg(feature = "collections")]
+    pub(super) fn for_groups() -> Self {
+        Self { list_all_survivors: true, ..Self::default() }
+    }
+
     /// Every event kept, in order: `seq` runs from 1.
     pub fn events(&self) -> &[Event] {
         &self.events
@@ -77,6 +83,8 @@ impl Roster {
     /// stands in the chapter as `locate_surname` finds it: of more than one letter or syllable, and in its own
     /// case where its script has case.
     ///
+    /// A provisional roster keeps every surviving id available across groups, even after a gap in mentions.
+    ///
     /// The surname reaches a character the chapter names in a form it has not carried yet: one met as "Mrs.
     /// Marsh" and written "Ada Marsh" here would otherwise go unlisted, and the model would give it a second id.
     pub fn listed(&self, chapter: &ChapterText) -> Vec<String> {
@@ -84,6 +92,9 @@ impl Roster {
         (0..self.characters.len())
             .filter(|&index| self.characters[index].merged_into.is_none())
             .filter(|&root| {
+                if self.list_all_survivors {
+                    return true;
+                }
                 let last = self.members(root).map(|member| member.last).max().unwrap_or(0);
                 let recent = last < number && number <= last.saturating_add(2);
                 recent
@@ -281,12 +292,6 @@ impl Roster {
 /// A name's given name and surname, reduced, when it has both.
 fn full_name(name: &Name) -> Option<(String, String)> {
     Some((reduce(name.given.as_deref()?), reduce(name.surname.as_deref()?)))
-}
-
-/// The fact a relation of `kind` from `from` to `to` states, as a key: a kind that is not directed holds between the
-/// two alike, so its fact is one whichever way round it is stated, as the fold keeps it.
-pub(crate) fn fact<'a>(from: &'a str, kind: RelationKind, to: &'a str) -> (&'static str, &'a str, &'a str) {
-    if kind.directed() || from < to { (kind.as_str(), from, to) } else { (kind.as_str(), to, from) }
 }
 
 /// The ids an event names.

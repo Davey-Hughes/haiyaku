@@ -187,7 +187,7 @@ fn selection_checks_the_whole_batch() -> haiyaku::Result<()> {
     let island_id = draft.stories[0].id.clone();
     let selection = editor.select(&draft, Choice::One(island_id.clone()))?;
     let [island] = selection.stories() else { panic!("expected only Island") };
-    assert_eq!(island.estimated_calls(), 4);
+    assert_eq!(selection.estimated_calls(&island_id), Some(4));
     assert_eq!(island.chapters[1].range.start, Position { document: 0, block: 3 });
     assert_eq!(island.chapters[1].range.end, Position { document: 0, block: 5 });
     assert!(island.chapters.iter().all(|chapter| chapter.characters > 0));
@@ -259,6 +259,58 @@ fn selection_checks_the_whole_batch() -> haiyaku::Result<()> {
         assert_eq!(editor.check(&bad).estimated_calls, 0);
         assert!(editor.select(&bad, Choice::All).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn estimates_count_kept_story_blocks() -> haiyaku::Result<()> {
+    use common::collection::{single_chapter, split_chapter};
+
+    let dir = TempDir::new()?;
+    let cases = [(1, 2), (9, 2), (10, 2), (11, 4), (19, 4), (20, 4), (21, 6), (264, 54)];
+    for (blocks, total) in cases {
+        let editor = Editor::open(&single_chapter(dir.path(), blocks))?;
+        let mut draft = editor.propose();
+        let id = draft.stories[0].id.clone();
+        draft.apply(Edit::Accept { id: id.clone() })?;
+        let selection = editor.select(&draft, Choice::One(id.clone()))?;
+        let report = editor.check(&draft);
+        assert_eq!(selection.estimated_calls(&id), Some(total), "{blocks} blocks");
+        assert_eq!(selection.estimated_calls("missing"), None);
+        assert_eq!(report.estimated_calls, total);
+        assert_eq!(report.provisional_calls(), total - 2);
+    }
+
+    let editor = Editor::open(&split_chapter(dir.path(), 4))?;
+    let mut draft = editor.propose();
+    let id = draft.stories[1].id.clone();
+    draft.apply(Edit::Exclude { id: draft.stories[0].id.clone() })?;
+    draft.apply(Edit::Accept { id: id.clone() })?;
+    assert_eq!(editor.book().documents.iter().map(|doc| doc.blocks.len()).collect::<Vec<_>>(), [7, 0, 4]);
+    assert_eq!(editor.select(&draft, Choice::All)?.estimated_calls(&id), Some(2));
+    assert_eq!(editor.check(&draft).estimated_calls, 2);
+
+    let path = outlined_book(
+        dir.path(),
+        "long.epub",
+        r##"<li><a href="../plays.xhtml#first">Fog</a><ol><li><a href="../plays.xhtml#first">Dawn</a></li>
+        <li><a href="../plays.xhtml#second">Night</a></li></ol></li><li><a href="../plays.xhtml#last">Bridge</a></li>"##,
+        &format!(
+            r#"<h2 id="first">Dawn</h2>{text}<h2 id="second">Night</h2>{text}<h2 id="last">Bridge</h2>{text}"#,
+            text = "<p>The fog rolls in.</p>".repeat(21)
+        ),
+    );
+    let editor = Editor::open(&path)?;
+    let mut draft = editor.propose();
+    let id = draft.stories[0].id.clone();
+    let pending = draft.stories[1].id.clone();
+    draft.apply(Edit::Accept { id: id.clone() })?;
+    let selection = editor.select(&draft, Choice::One(id.clone()))?;
+    assert_eq!(selection.estimated_calls(&id), Some(4));
+    assert_eq!(selection.estimated_calls(&pending), None);
+    let report = editor.check(&draft);
+    assert_eq!(report.estimated_calls, 4);
+    assert_eq!(report.provisional_calls(), 0);
     Ok(())
 }
 

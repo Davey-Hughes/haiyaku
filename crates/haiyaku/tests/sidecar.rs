@@ -6,6 +6,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::provisional::{ORPHANS, event_rows, group_counts, island, seed, seed_at};
 use common::stories::{FILE, OTHER_FILE, at, story};
 use common::{
     VERSION_TWO, db, keeper, keeper_with_appearance, keepers, keepers_links, keepers_logs, keepers_return, version_one,
@@ -13,9 +14,9 @@ use common::{
 use haiyaku::fold::EntityKey;
 use haiyaku::log::BookLog;
 use haiyaku::store::{
-    Link, LinkMethod, Order, SCHEMA_VERSION, Series, export_book, export_collection, export_series, import_book,
-    import_collection, import_series, put_links, put_series, read_book, read_layout, read_links, read_series,
-    schema_version, sha256_file, write_book, write_story,
+    Link, LinkMethod, Order, SCHEMA_VERSION, Series, StoryLayout, export_book, export_collection, export_series,
+    import_book, import_collection, import_series, put_links, put_series, read_book, read_layout, read_links,
+    read_series, schema_version, sha256_file, write_book, write_story,
 };
 use haiyaku::{Error, Result};
 use rusqlite::Connection;
@@ -155,6 +156,250 @@ fn collection_sidecars_are_atomic() -> Result<()> {
     Ok(())
 }
 
+fn two_grouped_stories() -> [(StoryLayout, BookLog); 2] {
+    let (mut first, first_log) = island();
+    let (mut second, second_log) = story(FILE, "port", &[32], 56);
+    second.spine[0].blocks = 60;
+    first.spine.clone_from(&second.spine);
+    [(first, first_log), (second, second_log)]
+}
+
+fn empty_second_group(conn: &Connection, key: &str) -> Result<()> {
+    conn.execute("DELETE FROM main.haiyaku_provisional_event WHERE book = ?1 AND number = 2", [key])?;
+    conn.execute("UPDATE main.haiyaku_provisional_group SET event_count = 0 WHERE book = ?1 AND number = 2", [key])?;
+    Ok(())
+}
+
+#[test]
+fn groups_travel_only_with_members() -> Result<()> {
+    let dir = dir();
+    let collection_path = dir.path().join("collection.db");
+    let series_path = dir.path().join("series.db");
+    let [first, second] = two_grouped_stories();
+    let included = first.1.book.sha256.clone();
+    let excluded = second.1.book.sha256.clone();
+    let later = keepers_return();
+    let series = Series {
+        name: "coast".into(),
+        title: "Coast".into(),
+        orders: vec![Order { name: "published".into(), books: vec![included.clone(), later.book.sha256.clone()] }],
+    };
+    let order = &series.orders[0].name;
+    let links = [Link {
+        earlier: EntityKey { book: included.clone(), id: "ada".into() },
+        later: EntityKey { book: later.book.sha256.clone(), id: "ada".into() },
+        method: LinkMethod::Name,
+        chapter: 1,
+        at: later.events[0].at.clone(),
+    }];
+    let mut source = db();
+    for (layout, log) in [&first, &second] {
+        write_story(&mut source, layout, log, false)?;
+        seed_at(&source, &log.book.sha256, 0, layout.chapter_starts[0].block)?;
+    }
+    empty_second_group(&source, &excluded)?;
+    write_book(&mut source, &later)?;
+    put_series(&mut source, &series)?;
+    put_links(&mut source, &series.name, order, &links, &[first.1.clone(), later.clone()])?;
+    export_collection(&source, FILE, &collection_path)?;
+    export_series(&source, &series.name, &series_path)?;
+
+    let series_file = Connection::open(&series_path)?;
+    assert_eq!(group_counts(&series_file, &included)?, [1, 2]);
+    assert!(group_counts(&series_file, &excluded)?.is_empty());
+    assert_eq!(count(&series_file, "haiyaku_provisional"), 1);
+    assert_eq!(count(&series_file, "haiyaku_provisional_event"), 3);
+    assert_eq!(event_rows(&series_file, &included)?, event_rows(&source, &included)?);
+
+    let mut target = db();
+    for _ in 0..2 {
+        import_collection(&mut target, &collection_path, FILE)?;
+        for (key, counts) in [(&included, [1, 2]), (&excluded, [1, 0])] {
+            assert_eq!(group_counts(&target, key)?, counts);
+            assert_eq!(event_rows(&target, key)?, event_rows(&source, key)?);
+            assert_eq!(read_book(&target, key)?, read_book(&source, key)?);
+        }
+        // An incoming stream replaces a stale stream even when the ordinary log is unchanged.
+        target
+            .execute("UPDATE main.haiyaku_provisional_event SET quote = 'Old quote.' WHERE book = ?1", [&included])?;
+        assert_eq!(import_series(&mut target, &series_path)?, series);
+        assert_eq!(event_rows(&target, &included)?, event_rows(&source, &included)?);
+        assert_eq!(event_rows(&target, &excluded)?, event_rows(&source, &excluded)?);
+        assert_eq!(read_book(&target, &later.book.sha256)?, later);
+        assert_eq!(read_links(&target, &series.name, order)?, links);
+    }
+    Ok(())
+}
+
+#[test]
+fn bad_second_member_rolls_back() -> Result<()> {
+    let dir = dir();
+    let collection_path = dir.path().join("collection.db");
+    let series_path = dir.path().join("series.db");
+    let damaged_path = dir.path().join("damaged.db");
+    let [(first, before), (second, second_log)] = two_grouped_stories();
+    let first_key = before.book.sha256.clone();
+    let second_key = &second_log.book.sha256;
+    let series = "coast".to_owned();
+    let order = "published".to_owned();
+    let reading_order = Series {
+        name: series.clone(),
+        title: "Coast".into(),
+        orders: vec![Order { name: order.clone(), books: vec![first_key.clone(), second_key.clone()] }],
+    };
+    let old_links = [Link {
+        earlier: EntityKey { book: first_key.clone(), id: "ada".into() },
+        later: EntityKey { book: second_key.clone(), id: "ada".into() },
+        method: LinkMethod::Name,
+        chapter: 1,
+        at: second_log.events[0].at.clone(),
+    }];
+    let mut db = db();
+    write_story(&mut db, &first, &before, false)?;
+    write_story(&mut db, &second, &second_log, false)?;
+    seed(&db, &first_key)?;
+    seed_at(&db, second_key, 0, 32)?;
+    empty_second_group(&db, second_key)?;
+    let old_events = event_rows(&db, &first_key)?;
+    put_series(&mut db, &reading_order)?;
+    put_links(&mut db, &series, &order, &old_links, &[before.clone(), second_log.clone()])?;
+
+    let mut source = common::db();
+    let mut revised = before.clone();
+    revised.book.title = "Revised".into();
+    write_story(&mut source, &first, &revised, false)?;
+    write_story(&mut source, &second, &second_log, false)?;
+    put_series(&mut source, &reading_order)?;
+    export_collection(&source, FILE, &collection_path)?;
+    export_series(&source, &series, &series_path)?;
+    // Seed the inputs independently of the transport being tested.
+    for path in [&collection_path, &series_path] {
+        let file = Connection::open(path)?;
+        seed(&file, &first_key)?;
+        seed_at(&file, second_key, 0, 32)?;
+        empty_second_group(&file, second_key)?;
+    }
+    for (path, import_series_sidecar) in [(&collection_path, false), (&series_path, true)] {
+        for (edit, key) in [
+            "DELETE FROM main.haiyaku_provisional_event WHERE book = ?1 AND seq = 1",
+            "DELETE FROM main.haiyaku_provisional_group WHERE book = ?1 AND number = 2",
+            "DELETE FROM main.haiyaku_provisional WHERE book = ?1",
+        ]
+        .into_iter()
+        .map(|edit| (edit, second_key.as_str()))
+        .chain(ORPHANS.map(|edit| (edit, "missing")))
+        {
+            fs::copy(path, &damaged_path)?;
+            let file = Connection::open(&damaged_path)?;
+            file.pragma_update(None, "foreign_keys", false)?;
+            assert_eq!(file.execute(edit, [key])?, 1);
+            if key == second_key {
+                let unchanged = fs::read(path)?;
+                let result = if import_series_sidecar {
+                    export_series(&file, &series, path)
+                } else {
+                    export_collection(&file, FILE, path)
+                };
+                assert!(result.is_err(), "{edit}: corrupt export succeeded");
+                assert_eq!(fs::read(path)?, unchanged);
+            }
+            drop(file);
+            if import_series_sidecar {
+                assert!(import_series(&mut db, &damaged_path).is_err(), "{edit}");
+            } else {
+                assert!(import_collection(&mut db, &damaged_path, FILE).is_err());
+            }
+            assert_eq!(read_book(&db, &first_key)?, before);
+            assert_eq!(read_links(&db, &series, &order)?, old_links);
+            assert_eq!(read_book(&db, second_key)?, second_log);
+            assert_eq!(group_counts(&db, second_key)?, [1, 0]);
+            assert_eq!(event_rows(&db, &first_key)?, old_events);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn collection_import_rejects_an_overturn_before_its_supporting_merge() -> Result<()> {
+    let dir = dir();
+    let path = dir.path().join("island.db");
+    let (layout, log) = island();
+    let key = &log.book.sha256;
+    let mut source = db();
+    write_story(&mut source, &layout, &log, false)?;
+    seed(&source, key)?;
+    export_collection(&source, FILE, &path)?;
+
+    let sidecar = Connection::open(&path)?;
+    sidecar
+        .execute("UPDATE main.haiyaku_provisional_group SET event_count = 5 WHERE book = ?1 AND number = 2", [key])?;
+    sidecar.execute(
+        "INSERT INTO main.haiyaku_provisional_event
+         (book, number, seq, document, block, quote, type, name_entity, text)
+         VALUES (?1, 2, 4, 0, 13, 'Bea arrived.', 'introduced', 'c3', 'Bea')",
+        [key],
+    )?;
+    sidecar.execute(
+        "INSERT INTO main.haiyaku_provisional_event
+         (book, number, seq, document, block, quote, type, overturn_from, overturn_to, overturn_kind, overturn_note)
+         VALUES (?1, 2, 5, 0, 14, 'Bea had never met Bo.', 'overturned', 'c3', 'c2', 'friend', 'never met')",
+        [key],
+    )?;
+    sidecar.execute(
+        "INSERT INTO main.haiyaku_provisional_event
+         (book, number, seq, document, block, quote, type, same_as_entity, other)
+         VALUES (?1, 2, 6, 0, 15, 'Bea was Ada.', 'same_as', 'c1', 'c3')",
+        [key],
+    )?;
+
+    let mut target = db();
+    let result = import_collection(&mut target, &path, FILE);
+    assert!(matches!(result, Err(Error::Invalid(ref why)) if why.contains("active relation")), "{result:?}");
+    assert!(read_layout(&target, FILE)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn standalone_import_refuses_unrelated_provisional_rows() -> Result<()> {
+    let dir = dir();
+    let mut target = library();
+    for edit in ORPHANS {
+        let path = exported(dir.path());
+        let source = Connection::open(&path)?;
+        source.pragma_update(None, "foreign_keys", false)?;
+        source.execute("UPDATE main.haiyaku_book SET title = 'Revised'", [])?;
+        source.execute(edit, ["missing"])?;
+        drop(source);
+        assert!(import_book(&mut target, &path, &hash()).is_err(), "{edit}");
+        assert_eq!(read_book(&target, &hash())?, keeper());
+        assert_eq!(read_links(&target, "keepers", "published")?, keepers_links());
+    }
+    Ok(())
+}
+
+#[test]
+fn series_export_rejects_provisional_rows_for_a_standalone_member() -> Result<()> {
+    let dir = dir();
+    let path = dir.path().join("series.db");
+    let member = hash();
+    let mut unrelated = keeper();
+    unrelated.book.sha256 = OTHER_FILE.into();
+    for edit in ORPHANS {
+        let mut source = library();
+        write_book(&mut source, &unrelated)?;
+        source.pragma_update(None, "foreign_keys", false)?;
+        assert_eq!(source.execute(edit, [OTHER_FILE])?, 1);
+        export_series(&source, "keepers", &path)?;
+        let before = fs::read(&path)?;
+
+        assert_eq!(source.execute(edit, [&member])?, 1);
+        let result = export_series(&source, "keepers", &path);
+        assert!(matches!(&result, Err(Error::Invalid(why)) if why.contains(&member)), "{edit}: {result:?}");
+        assert_eq!(fs::read(&path)?, before);
+    }
+    Ok(())
+}
+
 #[test]
 fn series_exports_only_members() -> Result<()> {
     let dir = dir();
@@ -245,7 +490,15 @@ fn export_holds_the_one_book_and_no_series() {
     assert_eq!(schema_version(&sidecar).unwrap(), Some(SCHEMA_VERSION));
     assert_eq!(read_book(&sidecar, &second).unwrap(), keepers_return());
     assert_eq!(count(&sidecar, "haiyaku_book"), 1);
-    for table in ["haiyaku_series", "haiyaku_order", "haiyaku_order_book", "haiyaku_link"] {
+    for table in [
+        "haiyaku_series",
+        "haiyaku_order",
+        "haiyaku_order_book",
+        "haiyaku_link",
+        "haiyaku_provisional",
+        "haiyaku_provisional_group",
+        "haiyaku_provisional_event",
+    ] {
         assert_eq!(count(&sidecar, table), 0, "{table}");
     }
 }
@@ -408,6 +661,14 @@ fn imports_v1_and_v2_series_without_rewriting_them() -> Result<()> {
         let mut target = db();
         assert_eq!(import_series(&mut target, &path)?, series);
         assert_eq!(read_book(&target, &log.book.sha256)?, log);
+        if version == 2 {
+            let copy = dir.path().join("v2-export.db");
+            let legacy = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            export_series(&legacy, &series.name, &copy)?;
+            let mut target = db();
+            assert_eq!(import_series(&mut target, &copy)?, series);
+            assert_eq!(read_book(&target, &log.book.sha256)?, log);
+        }
         assert_eq!(fs::read(&path)?, before);
     }
     Ok(())

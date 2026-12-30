@@ -2,16 +2,19 @@
 
 mod common;
 
-use common::stories::{OTHER_FILE, story};
+use common::provisional::{island, seed};
+use common::stories::OTHER_FILE;
 use common::{VERSION_TWO, keeper_with_appearance, version_one};
 use haiyaku::Error;
+use haiyaku::log::BookLog;
 use haiyaku::store::{
-    SCHEMA_VERSION, migrate, read_book, read_layout, read_links, read_series, schema_version, write_story,
+    SCHEMA_VERSION, StoryLayout, migrate, read_book, read_layout, read_links, read_series, schema_version, story_key,
+    write_story,
 };
 use rusqlite::Connection;
 
 /// In name order, as `tables` returns them.
-const TABLES: [&str; 19] = [
+const TABLES: [&str; 22] = [
     "haiyaku_appearance",
     "haiyaku_book",
     "haiyaku_chapter",
@@ -25,6 +28,9 @@ const TABLES: [&str; 19] = [
     "haiyaku_order",
     "haiyaku_order_book",
     "haiyaku_overturn",
+    "haiyaku_provisional",
+    "haiyaku_provisional_event",
+    "haiyaku_provisional_group",
     "haiyaku_relation",
     "haiyaku_same_as",
     "haiyaku_schema",
@@ -54,6 +60,13 @@ fn dangling(conn: &Connection) -> Vec<String> {
 
 fn foreign_keys(conn: &Connection) -> bool {
     conn.pragma_query_value(None, "foreign_keys", |row| row.get(0)).unwrap()
+}
+
+fn migration_story() -> (StoryLayout, BookLog) {
+    let (mut layout, mut log) = island();
+    layout.file = OTHER_FILE.into();
+    log.book.sha256 = story_key(&layout.file, &layout.id).unwrap();
+    (layout, log)
 }
 
 /// A current database with two invented books, a reading order and a link.
@@ -115,9 +128,9 @@ fn filled_v2() -> Connection {
 fn migrate_creates_every_table() {
     let conn = Connection::open_in_memory().unwrap();
     migrate(&conn).unwrap();
+    assert_eq!(schema_version(&conn).unwrap(), Some(4));
     assert_eq!(tables(&conn), TABLES);
-    assert_eq!(schema_version(&conn).unwrap(), Some(3));
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
 }
 
 #[test]
@@ -126,7 +139,7 @@ fn migrate_twice_is_a_no_op() {
     migrate(&conn).unwrap();
     migrate(&conn).unwrap();
     assert_eq!(tables(&conn), TABLES);
-    assert_eq!(schema_version(&conn).unwrap(), Some(3));
+    assert_eq!(schema_version(&conn).unwrap(), Some(4));
     assert_eq!(count(&conn, "haiyaku_schema"), 1);
 }
 
@@ -154,9 +167,9 @@ fn migrate_leaves_foreign_keys_as_set() {
 fn newer_schema_is_refused() {
     let conn = Connection::open_in_memory().unwrap();
     migrate(&conn).unwrap();
-    conn.execute("UPDATE haiyaku_schema SET version = 4", []).unwrap();
-    assert!(matches!(migrate(&conn), Err(Error::SchemaTooNew { found: 4, supported: 3 })));
-    assert_eq!(schema_version(&conn).unwrap(), Some(4));
+    conn.execute("UPDATE haiyaku_schema SET version = 5", []).unwrap();
+    assert!(matches!(migrate(&conn), Err(Error::SchemaTooNew { found: 5, supported: 4 })));
+    assert_eq!(schema_version(&conn).unwrap(), Some(5));
 }
 
 #[test]
@@ -164,7 +177,7 @@ fn migrate_in_a_rolled_back_transaction_leaves_no_tables() {
     let conn = Connection::open_in_memory().unwrap();
     let tx = conn.unchecked_transaction().unwrap();
     migrate(&tx).unwrap();
-    assert_eq!(schema_version(&tx).unwrap(), Some(3));
+    assert_eq!(schema_version(&tx).unwrap(), Some(4));
     tx.rollback().unwrap();
     assert!(tables(&conn).is_empty());
     assert_eq!(schema_version(&conn).unwrap(), None);
@@ -177,7 +190,7 @@ fn migrate_in_a_committed_transaction_stays() {
     migrate(&tx).unwrap();
     tx.commit().unwrap();
     assert_eq!(tables(&conn), TABLES);
-    assert_eq!(schema_version(&conn).unwrap(), Some(3));
+    assert_eq!(schema_version(&conn).unwrap(), Some(4));
 }
 
 #[test]
@@ -193,7 +206,7 @@ fn up_to_date_database_takes_no_write_lock() {
     // Fail at once on the writer's lock rather than wait for it.
     other.busy_timeout(std::time::Duration::ZERO).unwrap();
     migrate(&other).unwrap();
-    assert_eq!(schema_version(&other).unwrap(), Some(3));
+    assert_eq!(schema_version(&other).unwrap(), Some(4));
 }
 
 #[test]
@@ -209,7 +222,7 @@ fn migrate_looks_only_at_the_main_database() {
     assert_eq!(schema_version(&conn).unwrap(), None);
     migrate(&conn).unwrap();
     assert_eq!(tables(&conn), TABLES);
-    assert_eq!(schema_version(&conn).unwrap(), Some(3));
+    assert_eq!(schema_version(&conn).unwrap(), Some(4));
     assert_eq!(count(&conn, "main.haiyaku_schema"), 1);
     assert_eq!(count(&conn, "side.haiyaku_schema"), 1);
 }
@@ -225,7 +238,7 @@ fn a_temporary_table_of_the_name_is_not_the_schema() {
     assert_eq!(schema_version(&conn).unwrap(), None);
     migrate(&conn).unwrap();
     assert_eq!(tables(&conn), TABLES);
-    assert_eq!(schema_version(&conn).unwrap(), Some(3));
+    assert_eq!(schema_version(&conn).unwrap(), Some(4));
     // The version went into the main database's table and left the temporary one alone.
     let temporary: u32 = conn.query_row("SELECT version FROM temp.haiyaku_schema", [], |row| row.get(0)).unwrap();
     assert_eq!(temporary, 9);
@@ -253,12 +266,16 @@ fn fresh_connection_has_no_version() {
 #[test]
 fn every_table_takes_a_row_with_foreign_keys_on() {
     let mut conn = filled();
-    let (layout, log) = story(OTHER_FILE, "island", &[1, 3], 5);
+    let (layout, log) = migration_story();
     write_story(&mut conn, &layout, &log, false).unwrap();
+    seed(&conn, &log.book.sha256).unwrap();
     for table in TABLES {
         assert!(count(&conn, table) > 0, "{table} is empty");
     }
     assert!(dangling(&conn).is_empty());
+    conn.execute("DELETE FROM main.haiyaku_provisional WHERE book = ?1", [&log.book.sha256]).unwrap();
+    assert_eq!(count(&conn, "main.haiyaku_provisional_group"), 0);
+    assert_eq!(count(&conn, "main.haiyaku_provisional_event"), 0);
 }
 
 #[test]
@@ -368,7 +385,7 @@ fn version_one_migrates_keeping_every_row() {
     for on in [true, false] {
         let conn = version_one_db(on);
         migrate(&conn).unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), Some(3), "foreign keys on: {on}");
+        assert_eq!(schema_version(&conn).unwrap(), Some(4), "foreign keys on: {on}");
         assert_eq!(tables(&conn), TABLES, "foreign keys on: {on}");
         assert_eq!(read_book(&conn, &log.book.sha256).unwrap(), log, "foreign keys on: {on}");
         assert_eq!(dangling(&conn), Vec::<String>::new(), "foreign keys on: {on}");
@@ -384,7 +401,7 @@ fn version_one_migrates_inside_a_callers_transaction() {
         conn.execute_batch("BEGIN IMMEDIATE").unwrap();
         migrate(&conn).unwrap();
         conn.execute_batch("COMMIT").unwrap();
-        assert_eq!(schema_version(&conn).unwrap(), Some(3), "foreign keys on: {on}");
+        assert_eq!(schema_version(&conn).unwrap(), Some(4), "foreign keys on: {on}");
         assert_eq!(tables(&conn), TABLES, "foreign keys on: {on}");
         assert_eq!(read_book(&conn, &log.book.sha256).unwrap(), log, "foreign keys on: {on}");
         assert_eq!(dangling(&conn), Vec::<String>::new(), "foreign keys on: {on}");
@@ -410,7 +427,7 @@ fn version_one_migration_leaves_temporary_tables_of_its_names_alone() {
             .unwrap();
     }
     migrate(&conn).unwrap();
-    assert_eq!(schema_version(&conn).unwrap(), Some(3));
+    assert_eq!(schema_version(&conn).unwrap(), Some(4));
     assert_eq!(tables(&conn), TABLES);
     for name in names {
         let notes: Vec<String> = conn
@@ -438,13 +455,13 @@ fn version_two_migrates_without_changing_standalone_logs_or_links() {
 
     let tx = conn.unchecked_transaction().unwrap();
     migrate(&tx).unwrap();
-    assert_eq!(schema_version(&tx).unwrap(), Some(3));
+    assert_eq!(schema_version(&tx).unwrap(), Some(4));
     tx.rollback().unwrap();
     assert_eq!(schema_version(&conn).unwrap(), Some(2));
     assert_eq!(tables(&conn), v2_tables);
 
     migrate(&conn).unwrap();
-    assert_eq!(schema_version(&conn).unwrap(), Some(3));
+    assert_eq!(schema_version(&conn).unwrap(), Some(4));
     assert_eq!(tables(&conn), TABLES);
     assert_eq!([KEEPER, RETURN].map(|key| read_book(&conn, key).unwrap()), logs);
     assert_eq!(read_series(&conn, "keepers").unwrap(), series);
@@ -452,4 +469,25 @@ fn version_two_migrates_without_changing_standalone_logs_or_links() {
     assert!(read_layout(&conn, KEEPER).unwrap().is_empty());
     assert!(dangling(&conn).is_empty());
     assert!(foreign_keys(&conn));
+}
+
+#[test]
+fn v3_migrates_without_inventing_groups() -> haiyaku::Result<()> {
+    let mut conn = filled_v2();
+    conn.execute_batch(include_str!("../src/store/schema/003_collections.sql"))?;
+    conn.execute("UPDATE main.haiyaku_schema SET version = 3", [])?;
+    let (layout, log) = migration_story();
+    let key = log.book.sha256.clone();
+    write_story(&mut conn, &layout, &log, false)?;
+    let original = read_book(&conn, &key)?;
+    assert_eq!(schema_version(&conn)?, Some(3));
+    assert_eq!(read_layout(&conn, &layout.file)?, std::slice::from_ref(&layout));
+
+    migrate(&conn)?;
+    assert_eq!(schema_version(&conn)?, Some(4));
+    assert_eq!(count(&conn, "haiyaku_provisional"), 0);
+    assert_eq!(read_book(&conn, &key)?, original);
+    assert_eq!(read_layout(&conn, &layout.file)?, [layout]);
+    assert!(dangling(&conn).is_empty());
+    Ok(())
 }

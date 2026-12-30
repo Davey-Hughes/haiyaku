@@ -7,6 +7,7 @@
 pub mod collection;
 #[cfg(feature = "extract")]
 pub mod epub;
+pub mod provisional;
 pub mod stories;
 
 use std::io::{BufRead, BufReader, Read, Write};

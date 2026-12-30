@@ -1,5 +1,6 @@
 //! `haiyaku extract`: list a book's contents, or extract its chapters or reviewed stories.
 
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -8,7 +9,7 @@ use clap::ArgGroup;
 use haiyaku::Error;
 use haiyaku::book::Book;
 use haiyaku::collections::{Choice, Editor};
-use haiyaku::extract::{BatchOptions, Options, Progress, extract_book, extract_selection};
+use haiyaku::extract::{BatchOptions, GroupProgress, Options, Progress, extract_book, extract_selection_with_groups};
 use haiyaku::llm::{Backend, Settings, backend};
 use haiyaku::log::Chapter;
 use haiyaku::store::{read_book, require_standalone, write_book};
@@ -141,21 +142,55 @@ fn run_collection(args: &Args, path: &Path, db: Option<&Path>, env: Env<'_>) -> 
     if report.ready.is_empty() {
         return Ok(());
     }
+    let total =
+        report.ready.iter().map(|id| selection.estimated_calls(id).expect("ready story is selected")).sum::<usize>();
+    let ordinary = 2 * selection
+        .stories()
+        .iter()
+        .filter(|story| report.ready.contains(&story.id))
+        .map(|story| story.chapters.len())
+        .sum::<usize>();
+    let extra = total - ordinary;
+    tell(&format!("Ready: {total} model calls ({extra} provisional; before retries and cache hits)"))?;
     let cache = cache_path(args, env)?;
     let backend = extraction_backend(args, env)?;
     let extracted_at = clock::now();
     let options = BatchOptions { cache: cache.as_deref(), extracted_at: &extracted_at, replace: args.replace };
-    let mut unsaid = None;
-    extract_selection(&mut conn, &selection, backend.as_ref(), &options, &mut |event| {
-        // The library rechecks for skips, including stories another writer just completed.
-        if matches!(&event, Progress::Skipped { id } if report.skipped.iter().any(|reported| reported == id)) {
-            return;
-        }
+    let unsaid = RefCell::new(None);
+    let report_progress = |line: String| {
+        let mut unsaid = unsaid.borrow_mut();
         if unsaid.is_none() {
-            unsaid = tell(&story_progress(event)).err();
+            *unsaid = tell(&line).err();
         }
-    })?;
-    unsaid.map_or(Ok(()), Err)
+    };
+    extract_selection_with_groups(
+        &mut conn,
+        &selection,
+        backend.as_ref(),
+        &options,
+        &mut |event| {
+            // The library rechecks for skips, including stories another writer just completed.
+            if matches!(&event, Progress::Skipped { id } if report.skipped.iter().any(|reported| reported == id)) {
+                return;
+            }
+            report_progress(story_progress(event));
+        },
+        &mut |group| report_progress(group_progress(&group)),
+    )?;
+    unsaid.into_inner().map_or(Ok(()), Err)
+}
+
+fn group_progress(group: &GroupProgress<'_>) -> String {
+    format!(
+        "{}: group {}, blocks {:?}: {:.1} s, {} kept, {} rejected, {}",
+        group.id,
+        group.number,
+        group.blocks,
+        group.seconds,
+        group.kept,
+        group.rejected,
+        cost(group.cost_usd),
+    )
 }
 
 fn story_progress(event: Progress<'_>) -> String {

@@ -7,6 +7,7 @@ mod common;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use common::provisional::{island, seed, tap};
 use common::stories::{OTHER_FILE, story};
 use common::{db, keeper, keepers, keepers_links, keepers_logs, keepers_return};
 use haiyaku::fold::fold_book;
@@ -172,6 +173,43 @@ fn cast_at_block_reads_one_state_while_the_story_is_replaced() -> Result<()> {
     assert_written(&written);
     assert_eq!(cast, Some(fold_book(&log, 1)));
     assert_eq!(cast_at_block(&reader, &tap, &in_series())?, Some(fold_book(&replaced, 1)));
+    Ok(())
+}
+
+#[test]
+fn group_refresh_reads_one_snapshot() -> Result<()> {
+    let dir = dir();
+    let (mut layout, mut log) = island();
+    // The reader's other fixture is a standalone book under FILE.
+    layout.file = OTHER_FILE.into();
+    log.book.sha256 = haiyaku::store::story_key(&layout.file, &layout.id)?;
+    let key = log.book.sha256.clone();
+    let (reader, written) = interrupted_reader(dir.path(), "FROM main.haiyaku_provisional WHERE", move |writer| {
+        let tx = writer.transaction()?;
+        tx.execute(
+            "UPDATE main.haiyaku_provisional_event
+             SET text = 'Bea', given = 'Bea', quote = 'Bea lit the lamp.' WHERE book = ?1 AND seq = 1",
+            [&key],
+        )?;
+        tx.execute(
+            "UPDATE main.haiyaku_provisional_event SET quote = 'Bo greeted Bea.' WHERE book = ?1 AND seq = 2",
+            [&key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    });
+    let mut setup = Connection::open(dir.path().join("library.db"))?;
+    setup.pragma_update(None, "foreign_keys", true)?;
+    write_story(&mut setup, &layout, &log, false)?;
+    seed(&setup, &log.book.sha256)?;
+
+    let tap = Tap { file: OTHER_FILE, ..tap(22) };
+    let cast = cast_at_block(&reader, &tap, &Scope::Book)?.unwrap();
+    assert_written(&written);
+    assert_eq!(cast.characters[0].name.text, "Ada");
+    let refreshed = cast_at_block(&reader, &tap, &Scope::Book)?.unwrap();
+    assert_eq!(refreshed.characters[0].name.text, "Bea");
+    assert_eq!(cast.characters[0].key, refreshed.characters[0].key);
     Ok(())
 }
 

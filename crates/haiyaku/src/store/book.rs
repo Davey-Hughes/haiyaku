@@ -79,15 +79,19 @@ pub(super) fn write_standalone_in(conn: &Connection, log: &BookLog) -> Result<()
 
 /// Writes a checked log in the caller's immediate transaction with foreign keys on.
 pub(super) fn write_log(conn: &Connection, log: &BookLog) -> Result<()> {
-    let book = &log.book;
-    let sha256 = book.sha256.as_str();
     // Before the delete below: the links are dropped because a new log's ids may mean other characters,
     // and in the same log they mean the same ones. A caller that stores every sidecar it finds, changed or
     // not, would otherwise empty haiyaku_link.
     if is_stored(conn, log)? {
         return Ok(());
     }
+    replace_log(conn, log)
+}
 
+/// Writes a checked log that the caller has already found differs from the stored one.
+pub(super) fn replace_log(conn: &Connection, log: &BookLog) -> Result<()> {
+    let book = &log.book;
+    let sha256 = book.sha256.as_str();
     // The old rows, each table before the ones it references; a new book has none. Deleting an event takes
     // its child rows by cascade.
     conn.execute("DELETE FROM main.haiyaku_link WHERE later_book = ?1 OR earlier_book = ?1", [sha256])?;
@@ -256,7 +260,7 @@ pub(super) fn check_hash(sha256: &str) -> Result<()> {
 
 /// The fold reads events by `seq` and cuts them off at a chapter, so `seq` order has to be reading order:
 /// an event stored out of place would show a reader something from a chapter not yet read.
-fn check_reading_order(events: &[Event]) -> Result<()> {
+pub(super) fn check_reading_order(events: &[Event]) -> Result<()> {
     let mut chapter = 0;
     for (expected, event) in (1u32..).zip(events) {
         if event.seq != expected {
@@ -404,7 +408,7 @@ fn insert_events(conn: &Connection, book: &str, events: &[Event]) -> Result<()> 
 }
 
 /// The `type` of the event's row, one of those the `CHECK` of `haiyaku_event` lists.
-fn event_type(body: &EventBody) -> &'static str {
+pub(super) fn event_type(body: &EventBody) -> &'static str {
     match body {
         EventBody::Introduced { .. } => "introduced",
         EventBody::Named { .. } => "named",
@@ -417,7 +421,7 @@ fn event_type(body: &EventBody) -> &'static str {
 }
 
 /// An event from a row of the query in [`read_events`].
-fn event_from_row(row: &Row<'_>, book: &str) -> Result<Event> {
+pub(super) fn event_from_row(row: &Row<'_>, book: &str) -> Result<Event> {
     let seq: u32 = row.get("seq")?;
     let event_type: String = row.get("type")?;
     // The first column read from a child table is NOT NULL there, so it is NULL only when the join found no

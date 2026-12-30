@@ -17,9 +17,10 @@ use super::collection::{
 use super::series::{check_links, check_series, write_links, write_series};
 use super::{
     Link, SCHEMA_VERSION, Series, StoryLayout, in_snapshot, migrate, migrated_copy, read_book, read_layout, read_links,
-    read_series, require_foreign_keys, schema_version, story_key, write_book,
+    read_provisional_in, read_series, require_foreign_keys, schema_version, story_key, write_book,
 };
 use crate::log::BookLog;
+use crate::provisional::Provisional;
 use crate::{Error, Result};
 
 /// The SHA-256 of the file's bytes, in lowercase hex: the form a book's `sha256` is stored in.
@@ -68,7 +69,8 @@ pub fn export_book(conn: &Connection, sha256: &str, path: &Path) -> Result<()> {
     export(path, |sidecar| write_book(sidecar, &log))
 }
 
-/// Writes every completed story of the physical EPUB `file`, with its layout, to a sidecar at `path`.
+/// Writes every completed story of the physical EPUB `file`, with its layout and any provisional groups, to a
+/// sidecar at `path`.
 ///
 /// The layouts and logs come from one database snapshot. Publication replaces the file atomically, as in
 /// [`export_book`].
@@ -84,7 +86,8 @@ pub fn export_collection(conn: &Connection, file: &str, path: &Path) -> Result<(
 }
 
 /// Writes the series to a sidecar at `path`: a new SQLite file at [`SCHEMA_VERSION`] with its ordered members,
-/// including the layouts for member stories, and each order's links, all from one database snapshot.
+/// including the layouts and any provisional groups for member stories, and each order's links, all from one
+/// database snapshot.
 /// A link names characters by the ids of the logs it was made against, so the logs travel with the links.
 ///
 /// The file is written as [`export_book`] writes one: under another name in `path`'s directory, then renamed
@@ -229,6 +232,7 @@ impl WholeSeries {
 struct Member {
     log: BookLog,
     layout: Option<StoryLayout>,
+    groups: Option<Provisional>,
 }
 
 fn store_members(conn: &mut Connection, members: &[Member]) -> Result<()> {
@@ -241,7 +245,7 @@ fn store_members(conn: &mut Connection, members: &[Member]) -> Result<()> {
 fn write_members(conn: &Connection, members: &[Member]) -> Result<()> {
     for member in members {
         match &member.layout {
-            Some(layout) => write_story_in(conn, layout, &member.log, true)?,
+            Some(layout) => write_story_in(conn, layout, &member.log, true, member.groups.as_ref())?,
             None => write_standalone_in(conn, &member.log)?,
         }
     }
@@ -270,16 +274,18 @@ fn read_collection(conn: &Connection, file: &str) -> Result<Vec<Member>> {
 
 fn read_member(conn: &Connection, key: &str, layout: Option<StoryLayout>) -> Result<Member> {
     let log = read_book(conn, key)?;
-    if let Some(layout) = &layout {
+    let groups = if let Some(layout) = &layout {
         check_story(layout, &log)?;
         if has_book(conn, &layout.file)? {
             return Err(Error::Invalid(format!("file {} also holds a log under its physical hash", layout.file)));
         }
+        read_provisional_in(conn, layout)?
     } else {
-        require_standalone(conn, key)?;
+        check_standalone_member(conn, key)?;
         check_standalone_log(&log)?;
-    }
-    Ok(Member { log, layout })
+        None
+    };
+    Ok(Member { log, layout, groups })
 }
 
 /// The series `name` and what its sidecar carries with it, read from one state of the database: links read
@@ -323,11 +329,34 @@ fn check_membership(source: &Connection, members: &[Member]) -> Result<()> {
     for table in
         ["haiyaku_collection_document", "haiyaku_story_chapter", "haiyaku_order", "haiyaku_order_book", "haiyaku_link"]
     {
-        let orphan: Option<String> =
-            source.query_row(&format!("PRAGMA main.foreign_key_check({table})"), [], |row| row.get(0)).optional()?;
-        if orphan.is_some() {
-            return Err(Error::Invalid(format!("sidecar has an orphan row in {table}")));
-        }
+        check_foreign_keys(source, table)?;
+    }
+    check_provisional_membership(source, members)
+}
+
+fn check_provisional_membership(source: &Connection, members: &[Member]) -> Result<()> {
+    let mut headers = 0;
+    let mut groups = 0;
+    let mut events = 0;
+    for data in members.iter().filter_map(|member| member.groups.as_ref()) {
+        headers += 1;
+        groups += data.counts.len();
+        events += data.events.len();
+    }
+    for (table, expected) in
+        [("haiyaku_provisional", headers), ("haiyaku_provisional_group", groups), ("haiyaku_provisional_event", events)]
+    {
+        require_count(source, table, expected)?;
+        check_foreign_keys(source, table)?;
+    }
+    Ok(())
+}
+
+fn check_foreign_keys(source: &Connection, table: &str) -> Result<()> {
+    let orphan: Option<String> =
+        source.query_row(&format!("PRAGMA main.foreign_key_check({table})"), [], |row| row.get(0)).optional()?;
+    if orphan.is_some() {
+        return Err(Error::Invalid(format!("sidecar has an orphan row in {table}")));
     }
     Ok(())
 }
@@ -407,7 +436,11 @@ fn only_book(sidecar: &Connection, expected: &str) -> Result<BookLog> {
         .query_map([], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let found = match books.as_slice() {
-        [only] if only == expected => return read_standalone(sidecar, expected),
+        [only] if only == expected => {
+            let log = read_standalone(sidecar, expected)?;
+            check_provisional_membership(sidecar, &[])?;
+            return Ok(log);
+        }
         [only] => only.clone(),
         [] => "no book".to_owned(),
         several => format!("{} books", several.len()),
@@ -417,8 +450,26 @@ fn only_book(sidecar: &Connection, expected: &str) -> Result<BookLog> {
 
 /// Reads a standalone log in the caller's snapshot without detaching a story from its layout.
 fn read_standalone(conn: &Connection, hash: &str) -> Result<BookLog> {
-    require_standalone(conn, hash)?;
+    check_standalone_member(conn, hash)?;
     read_book(conn, hash)
+}
+
+fn check_standalone_member(conn: &Connection, key: &str) -> Result<()> {
+    require_standalone(conn, key)?;
+    // Older libraries can still be exported without migrating the source.
+    if schema_version(conn)?.is_some_and(|version| version >= 4) {
+        let stray: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM main.haiyaku_provisional WHERE book = ?1)
+                 OR EXISTS (SELECT 1 FROM main.haiyaku_provisional_group WHERE book = ?1)
+                 OR EXISTS (SELECT 1 FROM main.haiyaku_provisional_event WHERE book = ?1)",
+            [key],
+            |row| row.get(0),
+        )?;
+        if stray {
+            return Err(Error::Invalid(format!("standalone book {key} has provisional rows")));
+        }
+    }
+    Ok(())
 }
 
 /// The name of the one series in `source`, the database of the sidecar at `sidecar`.

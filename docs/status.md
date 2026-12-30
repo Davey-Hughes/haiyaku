@@ -39,8 +39,12 @@ the CLI.
 
 Rust callers can edit the draft by stable entry id and recheck it against
 the open EPUB. The check reports resolved ranges, gaps, issues, chapter
-sizes and two calls per eligible chapter. Select one reviewed story or
-all non-excluded stories to get an immutable snapshot for extraction.
+sizes and estimated calls for independently eligible stories. The estimate
+is two calls per kept chapter plus two per usable ten-block group in a
+story with one kept chapter. `Selection::estimated_calls` gives a selected
+story's total and `Report::provisional_calls` gives the extras in the check.
+Select one reviewed story or all non-excluded stories to get an immutable
+snapshot for extraction.
 Pending stories with known, disjoint extents do not block a single-story
 selection. Excluded material cannot be absorbed into a neighbouring chapter.
 If clipping a story leaves an excluded chapter without an end, stories
@@ -52,7 +56,7 @@ and resumed against the same EPUB, entirely in memory. Reopening keeps
 ids, decisions and prior explanations; validation recomputes current
 issues from the saved boundaries without repeating detection.
 
-Schema version 3 stores completed stories under separate log keys, with
+Schema version 3 introduced completed stories under separate log keys, with
 their original block ranges on a shared per-file spine. Rust callers can
 write and read layouts without EPUB, extraction or CLI features. A write
 rechecks the stored ranges in its transaction, so disjoint stories can be
@@ -69,7 +73,12 @@ Reader lookups can resolve a tap by physical EPUB hash, spine path, block
 and block numbering version. `story_at` identifies the stored story and
 finished chapter count; `cast_at_block` folds that story and any earlier
 members of the selected reading order in one snapshot. Gaps and
-unextracted stories have no cast. Document-only collection lookups work
+unextracted stories have no cast. With schema version 4 provisional data,
+a precise tap in a single-chapter story also shows complete groups of ten
+blocks before the tap. The groups use separate `p:` ids and show their
+facts as chapter 1. The finished chapter uses the ordinary log, and a
+version 3 library or a story without groups uses the finished-chapter
+cutoff. Document-only collection lookups work
 only when every block has the same story and cutoff. Casts and the shared
 log and series operations use the library in SQLite's `main` schema, even
 if the caller has same-named temporary tables or views.
@@ -78,13 +87,19 @@ Rust callers can preflight a checked selection against all completed
 ranges with `collections` alone. Collection extraction sends only the
 reviewed chapter blocks, keeps their physical evidence coordinates, starts
 each story with an empty roster and keeps replies and rejections under that
-story's log key. The full draft is rechecked in each story's write transaction.
+story's log key. For a story with one kept chapter, the ordinary pair of
+calls runs first, then an independent pair for each usable group. Both streams
+commit in the same write transaction, which rechecks the full draft.
+If any ready story needs groups, Rust extraction rejects a pre-v4 library
+before any backend call and directs the caller to `store::migrate`. The CLI
+migrates the library before extracting.
 Without replacement, a story another writer just completed is skipped if its
 boundaries and titles still match; the batch continues with the next story.
 Failed batches leave completed stories committed; a rerun skips those logs
 unless replacing and can reuse cached replies for unfinished stories.
+Completed logs without groups are refreshed only with `--replace`.
 
-The [collection run on Chiang's Exhalation](notes.md#collection-extraction-chiangs-exhalation-2026-12-28)
+Before O37, the [collection run on Chiang's Exhalation](notes.md#collection-extraction-chiangs-exhalation-2026-12-28)
 extracted nine stories in 18 chapters. After a sidecar import, the block
 lookups returned the expected story and cast for every story block.
 Eight stories had only one chapter, so `cast_at_block` returned an
@@ -95,8 +110,9 @@ commands. `extract` lists a book's table of contents, or extracts a range
 of its entries into the database, by default
 `$XDG_DATA_HOME/haiyaku/haiyaku.db`. With a reviewed `--collection` draft,
 `--story ID` extracts one story and `--all-stories` extracts every
-non-excluded story. It reports preflight skips before backend setup and
-each committed story before starting the next.
+non-excluded story. It reports preflight skips and the estimate for ready
+stories before backend setup, group progress separately from ordinary
+chapter statistics, and each committed story before starting the next.
 `show` prints the cast an extracted book or `--story ID` has after a
 chapter; with `--html` it writes a page that steps through the cast
 chapter by chapter, for checking a run. A collection EPUB requires the
@@ -238,8 +254,10 @@ first.
   extra call per later character
   ([the linking design](superpowers/specs/2026-11-22-haiyaku-linking-design.md),
   [the retry design](superpowers/specs/2026-12-28-haiyaku-link-retry-design.md)).
-- The cast cuts at the last chapter the reader finished, never mid-chapter;
-  the cut holds for a tap on a name too.
+- The cast cuts at the last chapter the reader finished. A precise tap in a
+  single-chapter collection story with provisional data shows the completed
+  groups of ten strictly before the tapped block, counted across the kept
+  range. At completion the ordinary chapter log supplies the cast (O37).
 - v1 links Korean series as well as English ones.
 - haiyaku builds its own model backends, learning from subcheck's; the two
   share no code.
@@ -570,10 +588,13 @@ owner's call.
   mean a dash there, and since U+2022 counts as a middle dot, a spaced list
   bullet "林 • 小雨" names a cast's 林·小雨. Not decided: whether white space beside
   a held hyphen or dot should part the name.
-- O37: When to show a character within a chapter. A tap includes only
-  finished chapters. In a story with one chapter, the story's own cast
-  stays empty even on the last block, though `show --at 1` can show the
-  finished story's cast. Eight of the nine stories in the Chiang run had
-  one chapter. An event records the block where its evidence quote
-  starts. The words that establish a fact can come later. What can a
-  tap safely show before the end of the chapter?
+- O37: Closed: extraction supplies provisional groups by default for
+  collection stories with exactly one kept chapter. A tap can show complete
+  groups of ten before its block. At 10, 11, 20 and 21 blocks extraction
+  estimates 2, 4, 4 and 6 calls respectively. Each provisional overturn
+  must match an active fact when recorded. Collection and series sidecars
+  carry both streams. All exports use v4, including standalone books;
+  upgrade the reader before sharing them. Older sidecars still import.
+  Provisional ids are separate and unlabeled aliases are omitted from the
+  local cast. The model can still misinterpret the text.
+  See [the single-chapter cast design](superpowers/specs/2026-12-29-haiyaku-single-chapter-cast-design.md).

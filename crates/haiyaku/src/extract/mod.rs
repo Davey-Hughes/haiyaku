@@ -7,14 +7,18 @@ mod check;
 #[cfg(feature = "collections")]
 mod collection;
 mod prompt;
+#[cfg(feature = "collections")]
+mod provisional;
 mod roster;
 mod run;
 mod text;
 
 pub use check::{Outcome, Rejected, check, check_reveals, reveal_schema, schema};
 #[cfg(feature = "collections")]
-pub use collection::{BatchOptions, Progress, extract_selection};
+pub use collection::{BatchOptions, Progress, extract_selection, extract_selection_with_groups};
 pub use prompt::{PROMPT_VERSION, SYSTEM, prompt, reveal_prompt};
+#[cfg(feature = "collections")]
+pub use provisional::GroupProgress;
 pub use roster::Roster;
 pub use run::{Options, extract_book};
 pub(crate) use text::quote_in;

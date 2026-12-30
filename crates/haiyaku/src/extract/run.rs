@@ -94,59 +94,70 @@ pub(super) fn extract_chapters(
     progress: &mut dyn FnMut(&Chapter),
 ) -> Result<BookLog> {
     let cache = cache.map(|dir| Cache::new(dir, &book.sha256));
-    let schema = schema();
-    let schema_text = schema.to_string();
-    let reveal_schema = reveal_schema();
-    let reveal_schema_text = reveal_schema.to_string();
     let mut roster = Roster::new();
     let mut rows = Vec::with_capacity(chapters.len());
     for chapter in chapters {
-        let (seconds, cost_usd, kept, rejected) = if chapter.blocks.is_empty() {
-            // Nothing a model said of a chapter with no text could be checked against it, so the call could only
-            // cost.
-            if let Some(cache) = &cache {
-                // An empty record, so that what an earlier run wrote for this entry does not stand for this one.
-                put_rejected(cache, chapter.toc_entry, &[], &[], &BTreeMap::new())?;
-            }
-            (0.0, Some(0.0), 0, 0)
-        } else {
-            let what = format!("chapter {} ({})", chapter.number, chapter.title);
-            let user = prompt(&roster, chapter);
-            let request = Request { system: SYSTEM, user: &user, schema: &schema };
-            // Any object fits: the checks turn a reply's items down one by one, so one bad item costs that item
-            // and not the call.
-            let first = format!("{what}, first call");
-            let reply = answer(backend, &request, &schema_text, cache.as_ref(), &first, Value::is_object)?;
-            let outcome = check(&mut roster, chapter, &reply.json);
-            let user = reveal_prompt(&roster, chapter);
-            let request = Request { system: SYSTEM, user: &user, schema: &reveal_schema };
-            let second = format!("{what}, reveal call");
-            let reveal = answer(backend, &request, &reveal_schema_text, cache.as_ref(), &second, Value::is_object)?;
-            let revealed = check_reveals(&mut roster, chapter, &reveal.json);
-            if let Some(cache) = &cache {
-                put_rejected(cache, chapter.toc_entry, &outcome.rejected, &revealed.rejected, &outcome.notes)?;
-            }
-            let rejected = outcome.rejected.len().saturating_add(revealed.rejected.len());
-            (
-                reply.seconds + reveal.seconds,
-                sum_costs(reply.cost_usd, reveal.cost_usd),
-                outcome.kept.saturating_add(revealed.kept),
-                u32::try_from(rejected).unwrap_or(u32::MAX),
-            )
-        };
-        let row = Chapter {
-            number: chapter.number,
-            toc_entry: chapter.toc_entry,
-            title: chapter.title.clone(),
-            seconds,
-            cost_usd,
-            kept,
-            rejected,
-        };
+        let what = format!("chapter {} ({})", chapter.number, chapter.title);
+        let row = run_passes(&mut roster, chapter, backend, cache.as_ref(), &what)?;
         progress(&row);
         rows.push(row);
     }
     Ok(BookLog { book, chapters: rows, documents, entities: roster.entities(), events: roster.events().to_vec() })
+}
+
+/// Runs both passes against the caller's roster and writes the completed rejection report.
+pub(super) fn run_passes(
+    roster: &mut Roster,
+    chapter: &ChapterText,
+    backend: &dyn Backend,
+    cache: Option<&Cache>,
+    what: &str,
+) -> Result<Chapter> {
+    let (seconds, cost_usd, kept, rejected) = if chapter.blocks.is_empty() {
+        // Nothing a model said of a chapter with no text could be checked against it, so the call could only cost.
+        if let Some(cache) = cache {
+            // An empty record, so that what an earlier run wrote for this entry does not stand for this one.
+            put_rejected(cache, chapter.toc_entry, &[], &[], &BTreeMap::new())?;
+        }
+        (0.0, Some(0.0), 0, 0)
+    } else {
+        let schema = schema();
+        let user = prompt(roster, chapter);
+        let request = Request { system: SYSTEM, user: &user, schema: &schema };
+        // Any object fits: the checks turn a reply's items down one by one, so one bad item costs that item
+        // and not the call.
+        let first = format!("{what}, first call");
+        let reply = answer(backend, &request, &schema.to_string(), cache, &first, Value::is_object)?;
+        let outcome = check(roster, chapter, &reply.json);
+
+        let reveal_schema = reveal_schema();
+        let user = reveal_prompt(roster, chapter);
+        let request = Request { system: SYSTEM, user: &user, schema: &reveal_schema };
+        let second = format!("{what}, reveal call");
+        let reveal = answer(backend, &request, &reveal_schema.to_string(), cache, &second, Value::is_object)?;
+        let revealed = check_reveals(roster, chapter, &reveal.json);
+
+        if let Some(cache) = cache {
+            put_rejected(cache, chapter.toc_entry, &outcome.rejected, &revealed.rejected, &outcome.notes)
+                .map_err(|error| cache.io_error(error, what, "write rejection report"))?;
+        }
+        let rejected = outcome.rejected.len().saturating_add(revealed.rejected.len());
+        (
+            reply.seconds + reveal.seconds,
+            sum_costs(reply.cost_usd, reveal.cost_usd),
+            outcome.kept.saturating_add(revealed.kept),
+            u32::try_from(rejected).unwrap_or(u32::MAX),
+        )
+    };
+    Ok(Chapter {
+        number: chapter.number,
+        toc_entry: chapter.toc_entry,
+        title: chapter.title.clone(),
+        seconds,
+        cost_usd,
+        kept,
+        rejected,
+    })
 }
 
 /// Writes to `cache` what the checks of the chapter at entry `toc_entry` turned down, the first call's and then

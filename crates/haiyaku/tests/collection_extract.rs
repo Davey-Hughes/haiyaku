@@ -2,14 +2,24 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use common::collection::plays;
+use common::collection::{
+    BRIDGE_QUOTE, FRIEND_QUOTE, LANTERN_QUOTE, REVERSAL_QUOTE, plays, single_chapter, single_chapter_with_ending,
+    split_chapter, two_long_stories,
+};
 use common::stories::{at, story};
-use haiyaku::collections::{Choice, Edit, Editor, Target};
-use haiyaku::extract::{BatchOptions, Progress, extract_selection};
+use haiyaku::collections::{ChapterDraft, Choice, Decision, Edit, Editor, Target};
+use haiyaku::extract::{BatchOptions, Progress, extract_selection, extract_selection_with_groups};
+use haiyaku::fold::Cast;
 use haiyaku::llm::{Backend, Replay, Reply, Request};
-use haiyaku::store::{migrate, read_book, read_layout, story_key, write_story};
+use haiyaku::store::{
+    Order, Series, export_collection, export_series, import_collection, import_series, migrate, put_series, read_book,
+    read_events, read_layout, story_key, write_story,
+};
+use haiyaku::{Scope, Tap, cast_at_block, characters_named, fold_series, story_at};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -52,8 +62,240 @@ impl<F: Fn() + Sync> Backend for RecordingReplay<F> {
     fn call(&self, request: &Request<'_>) -> haiyaku::Result<Reply> {
         self.calls.lock().unwrap().push(request.user.to_owned());
         (self.before)();
-        self.replay.call(request)
+        let mut reply = self.replay.call(request)?;
+        reply.seconds = 1.25;
+        reply.cost_usd = Some(0.125);
+        Ok(reply)
     }
+}
+
+fn tap(file: &str, block: u32) -> Tap<'_> {
+    Tap { file, document: "plays.xhtml", block, version: 1 }
+}
+
+#[test]
+fn only_a_usable_group_in_one_kept_chapter_runs_cold_or_warm() -> haiyaku::Result<()> {
+    let dir = TempDir::new()?;
+    for (last_blocks, expected_group) in [(4, None), (5, Some(0..10))] {
+        let editor = Editor::open(&split_chapter(dir.path(), last_blocks))?;
+        let mut draft = editor.propose();
+        let mut prefix = draft.stories.remove(0).chapters.remove(0);
+        prefix.decision = Decision::Excluded;
+        let id = draft.stories[0].id.clone();
+        draft.apply(Edit::Accept { id: id.clone() })?;
+        draft.stories[0].chapters.insert(0, prefix);
+        let selection = editor.select(&draft, Choice::All)?;
+        let expected_groups = expected_group.as_slice();
+        assert_eq!(selection.estimated_calls(&id), Some(2 + 2 * expected_groups.len()));
+        let replies = vec![json!({}); 2 + 2 * expected_groups.len()];
+        check_cold_and_warm(&editor, &selection, &replies, expected_groups, dir.path())?;
+    }
+
+    let editor = Editor::open(&single_chapter(dir.path(), 21))?;
+    let mut draft = editor.propose();
+    let id = draft.stories[0].id.clone();
+    draft.apply(Edit::Accept { id: id.clone() })?;
+    draft.apply(Edit::InsertChapter {
+        story: id,
+        before: None,
+        chapter: ChapterDraft {
+            id: "night".into(),
+            title: "Night".into(),
+            start: Target::Block { path: "plays.xhtml".into(), block: 11 },
+            decision: Decision::Kept,
+        },
+    })?;
+    let selection = editor.select(&draft, Choice::All)?;
+    check_cold_and_warm(&editor, &selection, &[(); 4].map(|()| json!({})), &[], dir.path())
+}
+
+fn check_cold_and_warm(
+    editor: &Editor,
+    selection: &haiyaku::collections::Selection<'_>,
+    replies: &[Value],
+    expected_groups: &[std::ops::Range<usize>],
+    cache: &std::path::Path,
+) -> haiyaku::Result<()> {
+    let id = &selection.stories()[0].id;
+    let key = story_key(&editor.book().sha256, id)?;
+    let mut db = common::db();
+    for replace in [false, true] {
+        let backend = RecordingReplay::new(if replace { &[] } else { replies }, || {});
+        let options = BatchOptions { cache: Some(cache), extracted_at: AT, replace };
+        let mut ranges = Vec::new();
+        let report =
+            extract_selection_with_groups(&mut db, selection, &backend, &options, &mut |_| {}, &mut |group| {
+                ranges.push(group.blocks);
+            })?;
+        assert_eq!(report.ready, [id.as_str()]);
+        assert_eq!(ranges, expected_groups);
+        assert_eq!(backend.calls.into_inner().unwrap().len(), if replace { 0 } else { replies.len() });
+        assert_eq!(read_book(&db, &key)?.chapters.len(), selection.stories()[0].chapters.len());
+        assert_eq!(cache.join(&key).join("provisional").is_dir(), !expected_groups.is_empty());
+    }
+    Ok(())
+}
+
+fn omit_story_key(mut cast: Cast) -> Cast {
+    cast.books.clear();
+    for character in &mut cast.characters {
+        character.key.book.clear();
+        character.first.book.clear();
+        character.last.book.clear();
+        assert!(character.merged.is_empty());
+    }
+    for relation in &mut cast.relations {
+        relation.a.book.clear();
+        relation.b.book.clear();
+        for fact in &mut relation.facts {
+            assert!(fact.from.is_none());
+            fact.first.book.clear();
+            fact.last.book.clear();
+            if let Some(overturned) = &mut fact.overturned {
+                overturned.at.book.clear();
+            }
+        }
+    }
+    cast
+}
+
+#[test]
+fn single_chapter_commits_both_streams() -> haiyaku::Result<()> {
+    let dir = TempDir::new()?;
+    let mut prior = None;
+    for (ending, name) in [("Secret heir arrives at dusk.", "Secret heir"), ("The ferryman returns.", "The ferryman")] {
+        let editor = Editor::open(&single_chapter_with_ending(dir.path(), 21, ending))?;
+        let mut draft = editor.propose();
+        let id = draft.stories[0].id.clone();
+        draft.apply(Edit::Accept { id: id.clone() })?;
+        let selection = editor.select(&draft, Choice::All)?;
+        let file = &editor.book().sha256;
+        let key = story_key(file, &id)?;
+        let tap = |block| tap(file, block);
+        let mut group_one = introduction("Marsh", LANTERN_QUOTE);
+        group_one["characters"][1] = introduction("Quinn", BRIDGE_QUOTE)["characters"][0].clone();
+        group_one["characters"][1]["ref"] = json!("new2");
+        let ordinary = json!({"characters": [
+            {"ref": "new1", "name": common::epub::name(name, None, None, None, None), "aliases": [], "evidence": ending},
+            {"ref": "new2", "name": common::epub::name("Ada Marsh", Some("Ada"), Some("Marsh"), None, None),
+                "aliases": [], "evidence": LANTERN_QUOTE}
+        ], "relations": [{"from": "new1", "to": "new2", "kind": "friend", "note": format!("{name} was her friend"),
+            "evidence": LANTERN_QUOTE}]});
+        let replies = [
+            ordinary,
+            json!({}),
+            group_one,
+            json!({"relations": [{"from": "c1", "to": "c2", "kind": "friend", "note": "They were friends.",
+                "evidence": FRIEND_QUOTE}]}),
+            json!({}),
+            json!({"overturned": [{"from": "c1", "to": "c2", "kind": "friend", "note": "They were never friends.",
+                "evidence": REVERSAL_QUOTE}]}),
+        ];
+        let replay = RecordingReplay::new(&replies, || {});
+        let options = BatchOptions { cache: None, extracted_at: AT, replace: false };
+        let mut db = common::db();
+        let progress = RefCell::new(Vec::new());
+        let mut group_ranges = Vec::new();
+        let result = extract_selection_with_groups(
+            &mut db,
+            &selection,
+            &replay,
+            &options,
+            &mut |event| match event {
+                Progress::Chapter { id: story, chapter } => {
+                    assert_eq!(story, id);
+                    assert_eq!(
+                        (chapter.number, chapter.toc_entry, chapter.cost_usd, chapter.seconds),
+                        (1, 1, Some(0.25), 2.5)
+                    );
+                    progress.borrow_mut().push("chapter");
+                }
+                Progress::Completed { id: story } => {
+                    assert_eq!(story, id);
+                    progress.borrow_mut().push("completed");
+                }
+                Progress::Skipped { .. } => panic!("unexpected skip"),
+            },
+            &mut |group| {
+                assert_eq!(group.id, id);
+                assert_eq!(group.number as usize, group_ranges.len() + 1);
+                assert_eq!((group.seconds, group.cost_usd, group.rejected), (2.5, Some(0.25), 0));
+                assert_eq!(group.kept, if group.number == 1 { 3 } else { 1 });
+                group_ranges.push(group.blocks);
+                progress.borrow_mut().push("group");
+            },
+        )?;
+        assert_eq!(result.ready, [id.as_str()]);
+        assert_eq!(group_ranges, [0..10, 10..20]);
+        assert_eq!(progress.into_inner(), ["chapter", "group", "group", "completed"]);
+        let calls = replay.calls.into_inner().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[..2].iter().all(|prompt| prompt.contains(ending)));
+        assert!(calls[2..].iter().all(|prompt| !prompt.contains(ending)));
+
+        let log = read_book(&db, &key)?;
+        assert_eq!(log.chapters.len(), 1);
+        assert_eq!(log.chapters[0].cost_usd, Some(0.25));
+        assert_eq!(read_events(&db, &key, None)?, log.events);
+        assert_eq!(log.events.len(), 3);
+        let finished = fold_series(std::slice::from_ref(&log), Some(1), &[]);
+        assert_eq!(characters_named(&finished, name).len(), 1);
+        assert_eq!(finished.relations[0].facts[0].quote, LANTERN_QUOTE);
+        assert!(finished.relations[0].facts[0].note.contains(name));
+        assert!(finished.characters.iter().all(|character| !character.key.id.starts_with("p:")));
+
+        let mut wrapper = common::db();
+        let replay = RecordingReplay::new(&replies, || {});
+        assert_eq!(extract_selection(&mut wrapper, &selection, &replay, &options, &mut |_| {})?, result);
+        assert_eq!(replay.calls.into_inner().unwrap(), calls);
+        assert_eq!(read_book(&wrapper, &key)?, log);
+
+        let series = Series {
+            name: "coast".into(),
+            title: "Coast".into(),
+            orders: vec![Order { name: "published".into(), books: vec![key.clone()] }],
+        };
+        put_series(&mut db, &series)?;
+        let collection_path = dir.path().join(format!("{file}-collection.db"));
+        let series_path = dir.path().join(format!("{file}-series.db"));
+        export_collection(&db, file, &collection_path)?;
+        export_series(&db, &series.name, &series_path)?;
+        let mut collection = common::db();
+        let mut series_db = common::db();
+        import_collection(&mut collection, &collection_path, file)?;
+        assert_eq!(import_series(&mut series_db, &series_path)?, series);
+
+        let mut casts = Vec::new();
+        for block in 0..21 {
+            assert_eq!(story_at(&db, &tap(block))?.unwrap().finished, 0);
+            let early_cast = cast_at_block(&db, &tap(block), &Scope::Book)?.unwrap();
+            assert!(characters_named(&early_cast, "Secret heir").is_empty());
+            if block < 10 {
+                assert!(early_cast.characters.is_empty());
+                assert!(early_cast.relations.is_empty());
+            } else {
+                assert_eq!(early_cast.characters.len(), 2);
+                assert_eq!(characters_named(&early_cast, "Ada Marsh").len(), 1);
+                assert!(early_cast.characters.iter().all(|character| character.key.id.starts_with("p:")
+                    && character.first.chapter == 1
+                    && character.last.chapter == 1));
+                assert_eq!(early_cast.characters[0].aliases[0].text, "Ada");
+                assert_eq!(early_cast.relations[0].facts[0].overturned.is_some(), block >= 20);
+            }
+            for imported in [&wrapper, &collection, &series_db] {
+                assert_eq!(cast_at_block(imported, &tap(block), &Scope::Book)?.unwrap(), early_cast);
+            }
+            let scope = Scope::Series { series: series.name.clone(), order: None };
+            assert_eq!(cast_at_block(&series_db, &tap(block), &scope)?, cast_at_block(&db, &tap(block), &scope)?);
+            casts.push(omit_story_key(early_cast));
+        }
+        assert!(cast_at_block(&db, &tap(9), &Scope::Book)?.unwrap().characters.is_empty());
+        let evidence = (calls[2..].to_vec(), casts);
+        if let Some(prior) = prior.replace(evidence.clone()) {
+            assert_eq!(evidence, prior);
+        }
+    }
+    Ok(())
 }
 
 fn introduction(surname: &str, evidence: &str) -> Value {
@@ -159,18 +401,228 @@ fn selection_resumes_after_port_fails() -> haiyaku::Result<()> {
 }
 
 #[test]
-fn batch_skips_a_story_committed_by_another_connection_during_a_call() -> haiyaku::Result<()> {
-    for timestamp in ["2026-12-28T00:00:01Z", AT] {
+fn provisional_failure_leaves_story_intact() -> haiyaku::Result<()> {
+    for (successful_calls, pass) in [(4, "first call"), (5, "reveal call")] {
         let dir = TempDir::new()?;
-        let editor = Editor::open(&plays(dir.path()))?;
+        let editor = Editor::open(&two_long_stories(dir.path()))?;
         let mut draft = editor.propose();
-        let island = draft.stories[0].id.clone();
-        let port = draft.stories[1].id.clone();
-        draft.apply(Edit::Accept { id: port.clone() })?;
+        let first = draft.stories[0].id.clone();
+        let second = draft.stories[1].id.clone();
+        for id in [&first, &second] {
+            draft.apply(Edit::Accept { id: id.clone() })?;
+        }
         let all = editor.select(&draft, Choice::All)?;
-        let one = editor.select(&draft, Choice::One(island.clone()))?;
+        let one = editor.select(&draft, Choice::One(second.clone()))?;
         let file = &editor.book().sha256;
-        let island_key = story_key(file, &island)?;
+        let first_key = story_key(file, &first)?;
+        let key = story_key(file, &second)?;
+        let mut db = common::db();
+        let options = BatchOptions { cache: Some(dir.path()), extracted_at: AT, replace: false };
+        let mut replies = vec![json!({}); 6 + successful_calls];
+        replies[6] = introduction("Marsh", LANTERN_QUOTE);
+        replies[8] = introduction("Quinn", BRIDGE_QUOTE);
+        let backend = RecordingReplay::new(&replies, || {});
+        let mut completed = Vec::new();
+        let failed = extract_selection(&mut db, &all, &backend, &options, &mut |event| {
+            if let Progress::Completed { id } = event {
+                completed.push(id.to_owned());
+            }
+        });
+        let failed = failed.unwrap_err().to_string();
+        assert!(failed.contains(&format!("story {second:?}, group 2 (blocks 10..20), {pass}")), "{failed}");
+        assert_eq!(backend.calls.into_inner().unwrap().len(), 6 + successful_calls + 2);
+        assert_eq!(completed, [first.as_str()]);
+        assert!(read_book(&db, &key).is_err());
+        assert!(cast_at_block(&db, &tap(file, 41), &Scope::Book)?.is_none());
+        assert_eq!(read_layout(&db, file)?.len(), 1);
+        let first_log = read_book(&db, &first_key)?;
+
+        let cache = dir.path().join(&key);
+        let ordinary_rejected = cache.join("rejected/001.json");
+        let group_rejected = cache.join("provisional/v1-10/1/rejected/001.json");
+        assert!(std::fs::read_to_string(&ordinary_rejected)?.contains("Ungrounded evidence for Marsh."));
+        assert!(std::fs::read_to_string(&group_rejected)?.contains("Ungrounded evidence for Quinn."));
+
+        let backend = RecordingReplay::new(&vec![json!({}); 6 - successful_calls], || {});
+        let result = extract_selection(&mut db, &all, &backend, &options, &mut |_| {})?;
+        assert_eq!(backend.calls.into_inner().unwrap().len(), 6 - successful_calls);
+        assert_eq!(result.skipped, [first.as_str()]);
+        assert_eq!(result.ready, [second.as_str()]);
+        assert_eq!(read_book(&db, &first_key)?, first_log);
+        assert!(std::fs::read_to_string(ordinary_rejected)?.contains("Ungrounded evidence for Marsh."));
+        assert!(std::fs::read_to_string(group_rejected)?.contains("Ungrounded evidence for Quinn."));
+        let before_failed_replace = read_book(&db, &key)?;
+        let tap = |block: u32| tap(file, 21 + block);
+        let old_cast = cast_at_block(&db, &tap(20), &Scope::Book)?;
+        assert_eq!(characters_named(old_cast.as_ref().unwrap(), "Ada Quinn").len(), 1);
+
+        let mut replies = vec![json!({}); successful_calls];
+        replies[0] = introduction("Quinn", BRIDGE_QUOTE);
+        let backend = RecordingReplay::new(&replies, || {});
+        let replace = BatchOptions { replace: true, cache: None, ..options };
+        let failed = extract_selection(&mut db, &one, &backend, &replace, &mut |_| {}).unwrap_err().to_string();
+        assert!(failed.contains(&format!("story {second:?}, group 2 (blocks 10..20), {pass}")), "{failed}");
+        assert_eq!(read_book(&db, &key)?, before_failed_replace);
+        assert_eq!(cast_at_block(&db, &tap(20), &Scope::Book)?, old_cast);
+
+        // A legacy log without groups is skipped with either a cold or a warm cache.
+        let mut legacy = common::db();
+        let layout = read_layout(&db, file)?.into_iter().find(|layout| layout.id == second).unwrap();
+        write_story(&mut legacy, &layout, &before_failed_replace, false)?;
+        for cache in [None, options.cache] {
+            let backend = RecordingReplay::new(&[], || {});
+            let result =
+                extract_selection(&mut legacy, &one, &backend, &BatchOptions { cache, ..options }, &mut |_| {})?;
+            assert_eq!(result.skipped, [second.as_str()]);
+            assert!(backend.calls.into_inner().unwrap().is_empty());
+            assert!(cast_at_block(&legacy, &tap(20), &Scope::Book)?.unwrap().characters.is_empty());
+        }
+        let backend = RecordingReplay::new(&[], || {});
+        let refresh = BatchOptions { replace: true, ..options };
+        assert_eq!(extract_selection(&mut legacy, &one, &backend, &refresh, &mut |_| {})?.ready, [second.as_str()]);
+        assert!(backend.calls.into_inner().unwrap().is_empty());
+        assert_eq!(read_book(&legacy, &key)?, before_failed_replace);
+        assert_eq!(cast_at_block(&legacy, &tap(20), &Scope::Book)?, old_cast);
+    }
+    Ok(())
+}
+
+#[test]
+fn failing_final_group_write_rolls_back_the_story() -> haiyaku::Result<()> {
+    let dir = TempDir::new()?;
+    let editor = Editor::open(&single_chapter(dir.path(), 21))?;
+    let mut draft = editor.propose();
+    let id = draft.stories[0].id.clone();
+    draft.apply(Edit::Accept { id: id.clone() })?;
+    let selection = editor.select(&draft, Choice::All)?;
+    let file = &editor.book().sha256;
+    let key = story_key(file, &id)?;
+    let mut replies = [(); 6].map(|()| json!({}));
+    replies[0] = introduction("Marsh", LANTERN_QUOTE);
+    replies[2] = introduction("Quinn", BRIDGE_QUOTE);
+
+    for replace in [false, true] {
+        let mut db = common::db();
+        let options = BatchOptions { cache: None, extracted_at: AT, replace };
+        let before = if replace {
+            let mut old = [(); 6].map(|()| json!({}));
+            old[0] = introduction("Quinn", BRIDGE_QUOTE);
+            old[2] = introduction("Marsh", LANTERN_QUOTE);
+            extract_selection(&mut db, &selection, &RecordingReplay::new(&old, || {}), &options, &mut |_| {})?;
+            Some(read_book(&db, &key)?)
+        } else {
+            None
+        };
+        let cast_before = if replace { cast_at_block(&db, &tap(file, 20), &Scope::Book)? } else { None };
+        let layout_before = read_layout(&db, file)?;
+        db.execute_batch(
+            "CREATE TRIGGER main.reject_final_group BEFORE INSERT ON main.haiyaku_provisional_group
+             WHEN NEW.number = 2 BEGIN SELECT RAISE(ABORT, 'test final group failure'); END;",
+        )?;
+        let mut completed = false;
+        let mut ranges = Vec::new();
+        let error = extract_selection_with_groups(
+            &mut db,
+            &selection,
+            &RecordingReplay::new(&replies, || {}),
+            &options,
+            &mut |event| completed |= matches!(event, Progress::Completed { .. }),
+            &mut |group| ranges.push(group.blocks),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("test final group failure"), "{error}");
+        assert_eq!(ranges, [0..10, 10..20]);
+        assert!(!completed);
+        if let Some(before) = before {
+            assert_eq!(read_book(&db, &key)?, before);
+            assert_eq!(cast_at_block(&db, &tap(file, 20), &Scope::Book)?, cast_before);
+        } else {
+            assert!(matches!(read_book(&db, &key), Err(haiyaku::Error::NotFound(_))));
+            assert!(matches!(cast_at_block(&db, &tap(file, 20), &Scope::Book), Err(haiyaku::Error::NotFound(_))));
+        }
+        assert_eq!(read_layout(&db, file)?, layout_before);
+    }
+    Ok(())
+}
+
+#[test]
+fn v3_batch_checks_later_provisional_work_before_any_calls() -> haiyaku::Result<()> {
+    let dir = TempDir::new()?;
+    let editor = Editor::open(&two_long_stories(dir.path()))?;
+    let mut draft = editor.propose();
+    let first = draft.stories[0].id.clone();
+    let second = draft.stories[1].id.clone();
+    for id in [&first, &second] {
+        draft.apply(Edit::Accept { id: id.clone() })?;
+    }
+    draft.apply(Edit::InsertChapter {
+        story: first.clone(),
+        before: None,
+        chapter: ChapterDraft {
+            id: "night".into(),
+            title: "Night".into(),
+            start: Target::Block { path: "plays.xhtml".into(), block: 11 },
+            decision: Decision::Kept,
+        },
+    })?;
+    let all = editor.select(&draft, Choice::All)?;
+    let mut conn = common::db();
+    let remove_v4 = |conn: &Connection| {
+        conn.execute_batch(
+            "DROP TABLE main.haiyaku_provisional_event;
+             DROP TABLE main.haiyaku_provisional_group;
+             DROP TABLE main.haiyaku_provisional;
+             UPDATE main.haiyaku_schema SET version = 3;",
+        )
+    };
+    remove_v4(&conn)?;
+    assert_eq!(all.preflight(&conn, false)?.ready, [first.as_str(), second.as_str()]);
+    let options = BatchOptions { cache: None, extracted_at: AT, replace: false };
+    let backend = RecordingReplay::new(&[(); 10].map(|()| json!({})), || {});
+    let result = extract_selection(&mut conn, &all, &backend, &options, &mut |_| {});
+    let calls = backend.calls.into_inner().unwrap().len();
+    assert_eq!(calls, 0, "{result:?}");
+    assert!(matches!(result, Err(haiyaku::Error::Invalid(ref why)) if why.contains("store::migrate")), "{result:?}");
+    assert!(read_layout(&conn, &editor.book().sha256)?.is_empty());
+
+    let ordinary = editor.select(&draft, Choice::One(first.clone()))?;
+    let backend = RecordingReplay::new(&[(); 4].map(|()| json!({})), || {});
+    let report = extract_selection(&mut conn, &ordinary, &backend, &options, &mut |_| {})?;
+    assert_eq!(report.ready, [first.as_str()]);
+    assert_eq!(backend.calls.into_inner().unwrap().len(), 4);
+
+    migrate(&conn)?;
+    let backend = RecordingReplay::new(&[(); 6].map(|()| json!({})), || {});
+    let report = extract_selection(&mut conn, &all, &backend, &options, &mut |_| {})?;
+    assert_eq!(report.ready, [second.as_str()]);
+    remove_v4(&conn)?;
+    let backend = RecordingReplay::new(&[], || {});
+    let report = extract_selection(&mut conn, &all, &backend, &options, &mut |_| {})?;
+    assert_eq!(report.skipped, [first, second]);
+    assert!(backend.calls.into_inner().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn batch_skips_a_story_committed_by_another_connection_during_a_call() -> haiyaku::Result<()> {
+    for compatible in [true, false] {
+        let dir = TempDir::new()?;
+        let editor = Editor::open(&two_long_stories(dir.path()))?;
+        let mut draft = editor.propose();
+        let first = draft.stories[0].id.clone();
+        let second = draft.stories[1].id.clone();
+        for id in [&first, &second] {
+            draft.apply(Edit::Accept { id: id.clone() })?;
+        }
+        let all = editor.select(&draft, Choice::All)?;
+        let mut competing_draft = draft.clone();
+        if !compatible {
+            competing_draft.apply(Edit::Rename { id: first.clone(), title: "Changed title".into() })?;
+        }
+        let one = editor.select(&competing_draft, Choice::One(first.clone()))?;
+        let file = &editor.book().sha256;
+        let first_key = story_key(file, &first)?;
+        let second_key = story_key(file, &second)?;
         let path = dir.path().join("library.db");
         let mut conn = Connection::open(&path)?;
         conn.pragma_update(None, "foreign_keys", true)?;
@@ -179,12 +631,21 @@ fn batch_skips_a_story_committed_by_another_connection_during_a_call() -> haiyak
         concurrent.pragma_update(None, "foreign_keys", true)?;
         let writer = Mutex::new(Some(concurrent));
         let saved = Mutex::new(None);
-        let replay = RecordingReplay::new(&[(); 6].map(|()| json!({})), || {
-            if let Some(mut writer) = writer.lock().unwrap().take() {
-                let options = BatchOptions { cache: None, extracted_at: timestamp, replace: false };
-                let replies = Replay::new(vec!["{}".into(); 4]);
+        let mut replies = [(); 12].map(|()| json!({}));
+        replies[2] = introduction("Marsh", LANTERN_QUOTE);
+        let calls = AtomicUsize::new(0);
+        let replay = RecordingReplay::new(&replies, || {
+            if calls.fetch_add(1, Ordering::Relaxed) == 5 {
+                let mut writer = writer.lock().unwrap().take().unwrap();
+                let options = BatchOptions { cache: None, extracted_at: "2026-12-28T00:00:01Z", replace: false };
+                let mut replies = [(); 6].map(|()| json!({}));
+                replies[2] = introduction("Quinn", BRIDGE_QUOTE);
+                let replies = Replay::new(replies.map(|reply| reply.to_string()).into());
                 extract_selection(&mut writer, &one, &replies, &options, &mut |_| {}).unwrap();
-                *saved.lock().unwrap() = Some(read_book(&writer, &island_key).unwrap());
+                *saved.lock().unwrap() = Some((
+                    read_book(&writer, &first_key).unwrap(),
+                    cast_at_block(&writer, &tap(file, 20), &Scope::Book).unwrap().unwrap(),
+                ));
             }
         });
 
@@ -195,12 +656,24 @@ fn batch_skips_a_story_committed_by_another_connection_during_a_call() -> haiyak
             Progress::Skipped { id } => finished.push((id.to_owned(), "skipped")),
             Progress::Chapter { .. } => {}
         });
-        let report = result.unwrap_or_else(|error| panic!("writer at {timestamp}: {error}"));
-        assert_eq!(report.skipped, [island.as_str()]);
-        assert_eq!(report.ready, [port.as_str()]);
-        assert_eq!(finished, [(island.clone(), "skipped"), (port.clone(), "completed")]);
-        assert_eq!(read_book(&conn, &island_key)?, saved.into_inner().unwrap().unwrap());
-        assert_eq!(read_book(&conn, &story_key(file, &port)?)?.book.extracted_at, AT);
+        if compatible {
+            let report = result?;
+            assert_eq!(report.skipped, [first.as_str()]);
+            assert_eq!(report.ready, [second.as_str()]);
+            assert_eq!(finished, [(first.clone(), "skipped"), (second, "completed")]);
+            assert_eq!(read_book(&conn, &second_key)?.book.extracted_at, AT);
+            assert_eq!(calls.load(Ordering::Relaxed), 12);
+        } else {
+            assert!(result.unwrap_err().to_string().contains(&first));
+            assert!(finished.is_empty());
+            assert!(read_book(&conn, &second_key).is_err());
+            assert_eq!(calls.load(Ordering::Relaxed), 6);
+        }
+        let (winner_log, winner_cast) = saved.into_inner().unwrap().expect("writer ran on the final group pass");
+        assert_eq!(read_book(&conn, &first_key)?, winner_log);
+        assert_eq!(cast_at_block(&conn, &tap(file, 20), &Scope::Book)?.unwrap(), winner_cast);
+        assert_eq!(winner_cast.characters.len(), 1);
+        assert_eq!(winner_cast.characters[0].name.text, "Ada Quinn");
     }
     Ok(())
 }

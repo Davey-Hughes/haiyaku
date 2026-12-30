@@ -2,17 +2,268 @@
 
 mod common;
 
+use common::provisional::{ORPHANS, event_rows, group_counts, island, seed, seed_reveals, tap};
 use common::stories::{FILE, OTHER_FILE, at, story};
 use common::{VERSION_TWO, db, keeper, keepers, keepers_links, keepers_logs, keepers_return, version_one};
-use haiyaku::fold::{EntityKey, fold_book};
-use haiyaku::log::{Document, Event, EventBody, Position};
+use haiyaku::fold::{ChapterRef, EntityKey, fold_book};
+use haiyaku::log::{Document, Entity, EntityKind, Event, EventBody, Name, Position, RelationKind};
 use haiyaku::store::{
-    Link, LinkMethod, Order, Series, SpineLayout, export_book, export_series, finished_chapters, import_book,
-    import_series, migrate, put_links, put_series, read_book, read_layout, read_links, read_series, schema_version,
-    series_holding, story_key, write_book, write_story,
+    Link, LinkMethod, Order, Series, SpineLayout, export_book, export_collection, export_series, finished_chapters,
+    import_book, import_collection, import_series, migrate, put_links, put_series, read_book, read_layout, read_links,
+    read_series, schema_version, series_holding, story_key, write_book, write_story,
 };
-use haiyaku::{Error, Result, Scope, Tap, cast_at, cast_at_block, fold_series, story_at};
+use haiyaku::{Error, Result, Scope, Tap, cast_at, cast_at_block, characters_named, fold_series, story_at};
 use rusqlite::Connection;
+
+#[test]
+fn a_tap_uses_only_prior_groups() -> Result<()> {
+    let mut conn = db();
+    let (layout, mut log) = island();
+    // The completed reply uses the same early evidence to record a name and fact that can spoil the ending.
+    log.entities.push(Entity { id: "bo".into(), kind: EntityKind::Character });
+    log.events.extend([
+        Event {
+            seq: 2,
+            chapter: 1,
+            at: at(2),
+            quote: "Ada lit the lamp.".into(),
+            body: EventBody::Named { entity: "ada".into(), name: named("Ada Storm", "Ada", "Storm") },
+        },
+        Event {
+            seq: 3,
+            chapter: 1,
+            at: at(12),
+            quote: "Bo greeted Ada.".into(),
+            body: EventBody::Introduced { entity: "bo".into(), name: named("Bo Storm", "Bo", "Storm") },
+        },
+        Event {
+            seq: 4,
+            chapter: 1,
+            at: at(12),
+            quote: "Bo greeted Ada.".into(),
+            body: EventBody::Relation {
+                from: "bo".into(),
+                to: "ada".into(),
+                kind: RelationKind::Family,
+                note: "separated twins".into(),
+            },
+        },
+    ]);
+    log.chapters[0].kept = 4;
+    write_story(&mut conn, &layout, &log, false)?;
+    assert_eq!(cast_at_block(&conn, &tap(25), &Scope::Book)?, Some(fold_book(&log, 0)));
+    seed(&conn, &log.book.sha256)?;
+
+    for (b, n) in [(2, 0), (11, 0), (12, 1), (21, 1), (22, 2), (25, 2), (12, 1)] {
+        let cast = cast_at_block(&conn, &tap(b), &Scope::Book)?.unwrap();
+        assert_eq!(cast.characters.len(), n, "physical block {b}");
+        assert!(cast.characters.iter().all(|c| c.key.id.starts_with("p:") && c.last.chapter == 1));
+        assert_eq!(story_at(&conn, &tap(b))?.unwrap().finished, 0);
+        assert!(characters_named(&cast, "Storm").is_empty());
+        assert!(cast.relations.iter().flat_map(|r| &r.facts).all(|f| f.kind == RelationKind::Friend));
+    }
+    assert!(cast_at_block(&conn, &tap(26), &Scope::Book)?.is_none());
+    assert!(story_at(&conn, &tap(26))?.is_none());
+    assert!(cast_at_block(&conn, &tap(1), &Scope::Book)?.is_none());
+    for invalid in [Tap { version: 2, ..tap(12) }, tap(30)] {
+        assert!(matches!(story_at(&conn, &invalid), Err(Error::Invalid(_))));
+        assert!(matches!(cast_at_block(&conn, &invalid, &Scope::Book), Err(Error::Invalid(_))));
+    }
+    for missing in [Tap { file: OTHER_FILE, ..tap(12) }, Tap { document: "missing.xhtml", ..tap(12) }] {
+        assert!(matches!(story_at(&conn, &missing), Err(Error::NotFound(_))));
+        assert!(matches!(cast_at_block(&conn, &missing, &Scope::Book), Err(Error::NotFound(_))));
+    }
+    assert_eq!(read_book(&conn, &log.book.sha256)?, log);
+    let finished = fold_book(&log, 1);
+    assert_eq!(finished.characters[0].name.text, "Ada Storm");
+    assert_eq!(finished.relations[0].facts[0].note, "separated twins");
+
+    conn.execute_batch(
+        "DELETE FROM main.haiyaku_provisional_event WHERE number = 2;
+         UPDATE main.haiyaku_provisional_group SET event_count = 0 WHERE number = 2;",
+    )?;
+    assert_eq!(cast_at_block(&conn, &tap(22), &Scope::Book)?, cast_at_block(&conn, &tap(12), &Scope::Book)?);
+    conn.execute("DELETE FROM main.haiyaku_provisional_group WHERE number = 2", [])?;
+    assert!(matches!(cast_at_block(&conn, &tap(2), &Scope::Book), Err(Error::Invalid(_))));
+    Ok(())
+}
+
+#[test]
+fn provisional_cast_keeps_series_cutoff() -> Result<()> {
+    let mut conn = db();
+    let (mut layout, mut log) = story(OTHER_FILE, "island", &[5], 14);
+    layout.spine[0] = SpineLayout { path: "first.xhtml".into(), blocks: 14 };
+    log.documents[0].path = "first.xhtml".into();
+    for (ordinal, path, blocks) in [(1, "empty.xhtml", 0), (2, "last.xhtml", 12)] {
+        layout.spine.push(SpineLayout { path: path.into(), blocks });
+        log.documents.push(Document { ordinal, path: path.into(), chapter: None });
+    }
+    layout.end = Position { document: 2, block: 11 };
+    write_story(&mut conn, &layout, &log, false)?;
+    let key = &log.book.sha256;
+    // The first group crosses the empty document and ends just after block 0 of last.xhtml.
+    conn.execute("INSERT INTO main.haiyaku_provisional VALUES (?1, 1, 10)", [key])?;
+    conn.execute("INSERT INTO main.haiyaku_provisional_group VALUES (?1, 1, 1)", [key])?;
+    conn.execute(
+        "INSERT INTO main.haiyaku_provisional_event
+         (book, number, seq, document, block, type, quote, name_entity, text, given)
+         VALUES (?1, 1, 1, 2, 0, 'introduced', 'Bo arrived.', 'c1', 'Bo', 'Bo')",
+        [key],
+    )?;
+    let [first, second] = keepers_logs();
+    write_book(&mut conn, &first)?;
+    write_book(&mut conn, &second)?;
+    let mut series = keepers();
+    series.orders[0].books.push(key.clone());
+    put_series(&mut conn, &series)?;
+    let links = keepers_links();
+    let logs = [first, second, log.clone()];
+    put_links(&mut conn, &series.name, "published", &links, &logs)?;
+    let scope = Scope::Series { series: series.name, order: None };
+    let base = Tap { file: OTHER_FILE, document: "last.xhtml", ..tap(0) };
+    let before = fold_series(&logs, Some(0), &links);
+    assert_eq!(cast_at_block(&conn, &base, &scope)?, Some(before.clone()));
+    let after = cast_at_block(&conn, &Tap { block: 1, ..base }, &scope)?.unwrap();
+    assert_eq!(&after.characters[..before.characters.len()], before.characters);
+    assert_eq!(after.characters.len(), before.characters.len() + 1);
+    assert_eq!(after.characters.last().unwrap().name.text, "Bo");
+    assert_eq!(after.relations, before.relations);
+    assert_eq!(after.books, before.books);
+    assert_eq!(cast_at_block(&conn, &Tap { block: 11, ..base }, &scope)?, None);
+    assert!(matches!(cast_at_block(&conn, &Tap { document: "empty.xhtml", ..base }, &scope), Err(Error::Invalid(_))));
+    for book in [OTHER_FILE, key] {
+        for document in ["first.xhtml", "empty.xhtml", "last.xhtml"] {
+            assert!(matches!(cast_at(&conn, book, document, &scope), Err(Error::NotFound(_))));
+            assert!(matches!(finished_chapters(&conn, book, document), Err(Error::NotFound(_))));
+        }
+    }
+    for table in ["haiyaku_provisional", "haiyaku_provisional_group", "haiyaku_provisional_event"] {
+        conn.execute_batch(&format!("CREATE TEMP VIEW {table} AS SELECT * FROM main.{table} WHERE 0"))?;
+        assert_eq!(cast_at_block(&conn, &Tap { block: 1, ..base }, &scope)?, Some(after.clone()), "{table}");
+    }
+    Ok(())
+}
+
+fn named(text: &str, given: &str, surname: &str) -> Name {
+    Name { text: text.into(), given: Some(given.into()), surname: Some(surname.into()), title: None, title_sex: None }
+}
+
+#[test]
+fn provisional_names_and_links_obey_the_cut() -> Result<()> {
+    let mut conn = db();
+    let (mut layout, mut log) = story(OTHER_FILE, "island", &[2], 36);
+    layout.spine[0].blocks = 36;
+    layout.spine.push(SpineLayout { path: "tail.xhtml".into(), blocks: 2 });
+    log.documents.push(Document { ordinal: 1, path: "tail.xhtml".into(), chapter: None });
+    layout.end = Position { document: 2, block: 0 };
+    log.entities[0].id = "c1".into();
+    let EventBody::Introduced { entity, .. } = &mut log.events[0].body else { unreachable!() };
+    *entity = "c1".into();
+    write_story(&mut conn, &layout, &log, false)?;
+    let key = log.book.sha256.clone();
+    seed_reveals(&conn, &key)?;
+
+    let earlier = keeper();
+    write_book(&mut conn, &earlier)?;
+    let series = Series {
+        name: "coast".into(),
+        title: "Coast".into(),
+        orders: vec![
+            Order { name: "published".into(), books: vec![earlier.book.sha256.clone(), key.clone()] },
+            Order { name: "reversed".into(), books: vec![key.clone(), earlier.book.sha256.clone()] },
+            Order { name: "other".into(), books: vec![earlier.book.sha256.clone()] },
+        ],
+    };
+    put_series(&mut conn, &series)?;
+    let scoped = |id: &str| EntityKey { book: key.clone(), id: id.into() };
+    let link = Link {
+        earlier: EntityKey { book: earlier.book.sha256.clone(), id: "ada".into() },
+        later: scoped("c1"),
+        chapter: 1,
+        at: at(2),
+        method: LinkMethod::Model { quote: "Ada lit the lamp.".into() },
+    };
+    let logs = [earlier, log];
+    put_links(&mut conn, &series.name, "published", std::slice::from_ref(&link), &logs)?;
+    let full = fold_series(&logs, Some(1), &[link]);
+    assert!(full.characters.iter().any(|c| c.merged.contains(&scoped("c1"))));
+    let scope = |order: &str| Scope::Series { series: series.name.clone(), order: Some(order.into()) };
+    let tap = |block| Tap { file: OTHER_FILE, ..tap(block) };
+    let chapter = ChapterRef { book: key.clone(), chapter: 1 };
+    let opening = cast_at_block(&conn, &tap(12), &Scope::Book)?.unwrap();
+    assert_eq!(opening.books, std::slice::from_ref(&key));
+    assert_eq!(opening.characters[1].name.text, "the visitor");
+    assert_eq!(opening.characters[1].name.rank(), 0);
+    assert_eq!(characters_named(&opening, "the visitor")[0].character.key, scoped("p:c3"));
+    assert!(characters_named(&opening, "the lamplighter").is_empty());
+    assert!(characters_named(&opening, "Ada Marsh").is_empty());
+
+    let middle = cast_at_block(&conn, &tap(22), &Scope::Book)?.unwrap();
+    assert_eq!(
+        characters_named(&middle, "Marsh").iter().map(|m| m.character.key.id.as_str()).collect::<Vec<_>>(),
+        ["p:c1", "p:c2"]
+    );
+    assert_eq!(middle.relations[0].b, scoped("p:c3"));
+    assert!(middle.relations[0].facts[0].overturned.is_none());
+    assert_eq!(middle.characters.len(), 3);
+
+    let later = cast_at_block(&conn, &tap(32), &Scope::Book)?.unwrap();
+    assert_eq!(later.characters.len(), 2);
+    assert_eq!(characters_named(&later, "Ada Marsh")[0].character.key, scoped("p:c1"));
+    assert_eq!(later.characters[0].merged, [scoped("p:c3")]);
+    assert!(characters_named(&later, "the visitor").is_empty());
+    assert_eq!(characters_named(&later, "Bowie")[0].character.key, scoped("p:c2"));
+    for character in &later.characters {
+        assert_eq!(character.first, chapter);
+        assert_eq!(character.last, chapter);
+    }
+    let relation = &later.relations[0];
+    assert_eq!((&relation.a, &relation.b), (&scoped("p:c1"), &scoped("p:c2")));
+    let fact = &relation.facts[0];
+    assert_eq!(fact.from, Some(scoped("p:c2")));
+    assert_eq!(fact.quote, "Bo tutored the visitor.");
+    assert_eq!(fact.first, chapter);
+    assert_eq!(fact.last, chapter);
+    assert_eq!(fact.overturned.as_ref().unwrap().at, chapter);
+    assert_eq!(fact.overturned.as_ref().unwrap().quote, "Bo never taught her.");
+    assert_eq!(cast_at_block(&conn, &tap(12), &Scope::Book)?, Some(opening));
+
+    let published = cast_at_block(&conn, &tap(32), &scope("published"))?.unwrap();
+    let earlier = fold_book(&logs[0], 3);
+    assert_eq!(&published.characters[..earlier.characters.len()], earlier.characters);
+    assert_eq!(&published.characters[earlier.characters.len()..], later.characters);
+    assert_eq!(&published.relations[..earlier.relations.len()], earlier.relations);
+    assert_eq!(&published.relations[earlier.relations.len()..], later.relations);
+    assert_eq!(published.books, [logs[0].book.sha256.clone(), key.clone()]);
+    assert_eq!(characters_named(&published, "the keeper")[0].character.key.book, logs[0].book.sha256);
+    assert_eq!(cast_at_block(&conn, &tap(32), &scope("reversed"))?, Some(later));
+    // On reaching the next book in this order, the earlier collection story uses its completed log.
+    let [previous, current] = [logs[1].clone(), logs[0].clone()];
+    let after_story = cast_at(&conn, &current.book.sha256, "front.xhtml", &scope("reversed"))?;
+    assert_eq!(after_story, fold_series(&[previous, current], Some(0), &[]));
+    assert_eq!(after_story.characters[0].key, scoped("c1"));
+    for unavailable in [Scope::Series { series: "missing".into(), order: None }, scope("missing"), scope("other")] {
+        assert!(matches!(cast_at_block(&conn, &tap(12), &unavailable), Err(Error::NotFound(_))));
+        assert_eq!(cast_at_block(&conn, &tap(1), &unavailable)?, None);
+    }
+    for book in [OTHER_FILE, &key] {
+        assert_eq!(cast_at(&conn, book, "tail.xhtml", &scope("published"))?, fold_series(&logs, Some(0), &[]));
+        assert_eq!(finished_chapters(&conn, book, "tail.xhtml")?, 0);
+        assert!(matches!(cast_at(&conn, book, "plays.xhtml", &Scope::Book), Err(Error::NotFound(_))));
+    }
+
+    conn.execute("UPDATE main.haiyaku_provisional_group SET event_count = 4 WHERE book = ?1 AND number = 3", [&key])?;
+    conn.execute(
+        "INSERT INTO main.haiyaku_provisional_event
+         (book, number, seq, document, block, type, quote, same_as_entity, other) VALUES
+         (?1, 3, 10, 0, 25, 'same_as', 'Bo was Marsh.', 'c1', 'c2')",
+        [&key],
+    )?;
+    assert!(
+        matches!(cast_at_block(&conn, &tap(12), &Scope::Book), Err(Error::Invalid(why)) if why.contains("related"))
+    );
+    Ok(())
+}
 
 #[test]
 fn stories_follow_the_selected_order() -> Result<()> {
@@ -326,7 +577,7 @@ fn story_layout_is_exclusive() -> Result<()> {
     let (port, port_log) = story(&file, "port", &[6], 9);
     write_story(&mut second, &port, &port_log, false)?;
     assert_eq!(read_layout(&db, &file)?.len(), 2);
-    assert_eq!(schema_version(&db)?, Some(3));
+    assert_eq!(schema_version(&db)?, Some(4));
     let (other_island, other_log) = story(OTHER_FILE, "island", &[1], 5);
     write_story(&mut second, &other_island, &other_log, false)?;
     assert_ne!(other_log.book.sha256, log.book.sha256);
@@ -548,6 +799,95 @@ fn imports_a_version_two_standalone_sidecar_read_only() -> Result<()> {
     import_book(&mut target, &path, FILE)?;
     assert_eq!(read_book(&target, FILE)?, whole);
     assert!(read_layout(&target, FILE)?.is_empty());
+    assert!(group_counts(&target, FILE)?.is_empty());
     assert_eq!(std::fs::read(&path)?, before);
+    Ok(())
+}
+
+#[test]
+fn standalone_export_rejects_provisional_rows_for_its_book() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let path = dir.path().join("standalone.db");
+    let legacy = Connection::open_in_memory()?;
+    let log = keeper();
+    version_one(&legacy, &log);
+    legacy.execute_batch(VERSION_TWO)?;
+    legacy.execute("UPDATE main.haiyaku_schema SET version = 2", [])?;
+    export_book(&legacy, FILE, &path)?;
+    let mut target = db();
+    import_book(&mut target, &path, FILE)?;
+    assert_eq!(read_book(&target, FILE)?, log);
+    assert_eq!(schema_version(&legacy)?, Some(2));
+
+    for edit in ORPHANS {
+        let mut source = db();
+        write_book(&mut source, &log)?;
+        source.pragma_update(None, "foreign_keys", false)?;
+        assert_eq!(source.execute(edit, [OTHER_FILE])?, 1);
+        export_book(&source, FILE, &path)?;
+        let before = std::fs::read(&path)?;
+
+        assert_eq!(source.execute(edit, [FILE])?, 1);
+        let result = export_book(&source, FILE, &path);
+        assert!(matches!(&result, Err(Error::Invalid(why)) if why.contains(FILE)), "{edit}: {result:?}");
+        assert_eq!(std::fs::read(&path)?, before);
+    }
+    Ok(())
+}
+
+#[test]
+fn v3_import_preserves_groups_only_for_identical_logs() -> Result<()> {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let (layout, log) = island();
+    let key = &log.book.sha256;
+    let mut revised = log.clone();
+    revised.book.title = "Island at dawn".into();
+    let series = Series {
+        name: "coast".into(),
+        title: "Coast".into(),
+        orders: vec![Order { name: "published".into(), books: vec![key.clone()] }],
+    };
+
+    for as_series in [false, true] {
+        let mut source = db();
+        let mut target = db();
+        write_story(&mut target, &layout, &log, false)?;
+        seed(&target, key)?;
+        let original_events = event_rows(&target, key)?;
+        for (incoming, expected_counts) in [(&log, &[1, 2][..]), (&revised, &[][..])] {
+            write_story(&mut source, &layout, incoming, true)?;
+            let path = dir.path().join("v3.db");
+            if as_series {
+                put_series(&mut source, &series)?;
+                export_series(&source, &series.name, &path)?;
+            } else {
+                export_collection(&source, FILE, &path)?;
+            }
+            let file = Connection::open(&path)?;
+            file.execute_batch(
+                "DROP TABLE main.haiyaku_provisional_event;
+                 DROP TABLE main.haiyaku_provisional_group;
+                 DROP TABLE main.haiyaku_provisional;
+                 UPDATE main.haiyaku_schema SET version = 3;",
+            )?;
+            drop(file);
+            let bytes = std::fs::read(&path)?;
+            {
+                let reader = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                assert_eq!(cast_at_block(&reader, &tap(22), &Scope::Book)?, Some(fold_book(incoming, 0)));
+            }
+
+            if as_series {
+                assert_eq!(import_series(&mut target, &path)?, series);
+            } else {
+                import_collection(&mut target, &path, FILE)?;
+            }
+            assert_eq!(std::fs::read(&path)?, bytes);
+            assert_eq!(read_book(&target, key)?, *incoming);
+            assert_eq!(group_counts(&target, key)?, expected_counts);
+            let expected_events = if expected_counts.is_empty() { &[][..] } else { &original_events };
+            assert_eq!(event_rows(&target, key)?, expected_events);
+        }
+    }
     Ok(())
 }

@@ -240,3 +240,8 @@ impl RelationKind {
         Self::ALL.into_iter().find(|kind| kind.as_str() == name)
     }
 }
+
+/// The key of a relation fact. Symmetric relations hold whichever way round they are stated.
+pub(crate) fn fact<'a>(from: &'a str, kind: RelationKind, to: &'a str) -> (&'static str, &'a str, &'a str) {
+    if kind.directed() || from < to { (kind.as_str(), from, to) } else { (kind.as_str(), to, from) }
+}

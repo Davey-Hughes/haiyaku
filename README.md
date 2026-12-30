@@ -25,6 +25,10 @@ sidecar of a book, collection or series, and
 `haiyaku show <book.epub> --series <file>` shows a book's cast after the
 books before it in a reading order.
 
+Exports of standalone books, collections and series all use schema version
+4. Upgrade the receiving reader to one that supports v4 before sharing a
+sidecar. Older sidecars still import.
+
 `link` asks about a character when a name brings a new candidate. If the
 model chooses none, it can ask once more about still eligible candidates
 in the first later chapter with a new usable quote and no ordinary call.
@@ -54,8 +58,9 @@ Use `--blocks` with the exact archive path to find a zero-based block number
 for a target such as `{ path = "plays.xhtml", block = 2 }`. `--check`
 reads the draft without changing it and prints the navigation, story and
 chapter ranges, gaps, diagnostics, chapter sizes and estimated model calls
-before retries and cache hits. It exits nonzero if there are outstanding
-errors. When one unresolved story could overlap several others, the check
+before retries and cache hits, with provisional calls shown separately.
+It exits nonzero if there are outstanding errors.
+When one unresolved story could overlap several others, the check
 reports that story's id and the number of affected stories together.
 All three modes run without a database or model and leave the EPUB untouched.
 
@@ -73,11 +78,26 @@ stories outside the selection. Each story gets its own cast, reply cache
 and chapter numbers. If a later story fails, the command has already
 printed the ids it committed. Run the same command again to skip unchanged
 completed stories and reuse replies cached for the unfinished story. The
-command reports stories skipped at preflight before setting up the backend.
+command reports preflight skips and the call estimate for ready stories
+before setting up the backend. If every story is skipped, it needs no backend.
+
+Each kept chapter takes two model calls before retries and cache hits.
+A story with exactly one kept chapter of `N` blocks also gets two
+provisional calls per complete group of ten whose end falls before the
+story ends: `2 + 2 × floor((N − 1) / 10)` calls in all. At 10, 11, 20
+and 21 blocks the totals are 2, 4, 4 and 6 calls, respectively. Both
+results commit together. Group progress and costs are reported separately
+from the ordinary chapter; standalone books and multi-chapter stories
+take only the ordinary calls.
+
+Rust callers extracting a selection with ready stories that need provisional
+groups must run `store::migrate` on a pre-v4 library before extraction. The
+CLI migrates automatically.
 
 Use `--replace` to refresh a selected story, including changes to its title
-or chapter titles. Title changes to unselected stories are reported and
-left pending. Changing the ranges of completed stories or converting an
+or chapter titles. Existing stories without provisional data are skipped
+until explicitly refreshed. Title changes to unselected stories are reported
+and left pending. Changing the ranges of completed stories or converting an
 already extracted standalone EPUB into a collection requires a fresh database.
 
 ### View and link extracted stories
@@ -90,7 +110,9 @@ has been extracted.
 `haiyaku export plays.epub` writes `plays.haiyaku.db` beside the EPUB,
 including every completed story and its block ranges. `haiyaku export
 coast.toml` writes `coast.series.haiyaku.db` beside the series file, with
-only the ordered members, their layouts and the order links. Rust callers
+only the ordered members, their layouts and the order links. Both carry
+provisional data for the stories they include. Older sidecars keep their
+original chapter cutoff when they have no provisional data. Rust callers
 can import a collection by its EPUB hash with `store::import_collection`
 or a series with `store::import_series`. Compatible partial imports keep
 other stories in the library.
@@ -189,11 +211,15 @@ pub fn review_scene(
 Use `Selection::preflight(&conn, replace)` to check a selected draft against
 a migrated library. The report lists ready and skipped ids, conflicts and
 pending title changes to unselected stories. Preflight is read-only and
-works with `collections` alone. Enable `extract` as well to pass the
+works with `collections` alone. `Selection::estimated_calls(id)` includes
+provisional calls for that selected story, and `Report::provisional_calls()`
+gives their share of the check's total. Enable `extract` as well to pass the
 selection, a model backend and `extract::BatchOptions` to
 `extract::extract_selection`. Its `Progress::Completed` event identifies each
-committed story even if a later story fails. The extraction connection must
-have foreign keys enabled and be outside a transaction.
+committed story even if a later story fails. Use
+`extract::extract_selection_with_groups` to receive separate group progress.
+The extraction connection must have foreign keys enabled and be outside
+a transaction.
 
 ### Store completed story logs in Rust
 
@@ -215,9 +241,24 @@ Without opening the EPUB, pass a `Tap` with the physical file's SHA-256,
 exact document path, zero-based block and block numbering version (`1`)
 to `story_at` or `cast_at_block`. `story_at` returns the story's id, log
 key (for `store::read_book` or `store::series_holding`), title and finished
-chapter count. `cast_at_block` includes facts only through the last
-finished chapter, with earlier books or stories included in a selected
-series order. Both return `None` in a gap or unextracted story.
+chapter count. Both return `None` in a gap or unextracted story.
+
+In a single-chapter collection story with provisional data, `cast_at_block`
+includes facts from complete groups of ten blocks before the tap. Blocks
+are counted from the story's start across spine documents: the first ten
+blocks show no local facts, and the eleventh can show the first group's
+facts. `story_at` still reports zero finished chapters. Provisional cards
+refer to chapter 1 of the story and have separate `p:` ids that do not
+carry over to the finished cast. Aliases with no name labels are omitted from
+local provisional cards; primary names are kept. The model sees only the
+group's text and what earlier groups established, but it can still
+misinterpret the text. For a finished-chapter answer, use the
+ordinary chapter log, for example with `show --at 1`.
+
+Other stories and libraries without provisional data, including version 3
+libraries, use the last finished chapter. A series lookup also includes
+earlier books or stories in the selected order; cross-book links to the
+current story do not take effect during a provisional lookup.
 
 For a collection, the document-only calls `cast_at` and
 `store::finished_chapters` require every block in a nonempty document to
