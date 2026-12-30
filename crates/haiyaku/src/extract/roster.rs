@@ -2,7 +2,7 @@
 //! given ids, the names each carries, the chapters each was seen in, and which turned out to be one.
 
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::text::{locate_name, locate_surname};
 use crate::book::ChapterText;
@@ -74,6 +74,61 @@ impl Roster {
         self.characters
             .iter()
             .map(|character| Entity { id: character.id.clone(), kind: EntityKind::Character })
+            .collect()
+    }
+
+    /// Companions from the accepted events before a provisional group's first call. Each original ID can
+    /// contribute context from its own introduction group even if it has since merged into another ID.
+    pub(super) fn description_context<'a>(&'a self, listed: &'a [String]) -> Vec<(&'a str, Vec<&'a str>)> {
+        if !self.list_all_survivors {
+            return Vec::new();
+        }
+
+        let mut introductions = HashMap::new();
+        let mut occupants: HashMap<_, Vec<_>> = HashMap::new();
+        for event in self.events() {
+            let block = (event.at.document, event.at.block);
+            match &event.body {
+                EventBody::Introduced { entity, .. } => {
+                    introductions.insert(entity.as_str(), (event.chapter, vec![block]));
+                    occupants.entry(block).or_default().push(self.survivor(entity));
+                }
+                EventBody::Appeared { entity } => {
+                    occupants.entry(block).or_default().push(self.survivor(entity));
+                }
+                EventBody::Alias { entity, .. } => {
+                    if let Some((group, blocks)) = introductions.get_mut(entity.as_str())
+                        && *group == event.chapter
+                    {
+                        blocks.push(block);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Gather every occupant first: reply order need not match who appeared first in a block.
+        let mut context: HashMap<_, HashSet<_>> = HashMap::new();
+        for (original, (_, blocks)) in introductions {
+            let id = self.survivor(original);
+            if self.shown_rank(id) == 0 {
+                let companions = context.entry(id).or_default();
+                for block in blocks {
+                    if let Some(others) = occupants.get(&block) {
+                        companions.extend(others.iter().copied().filter(|&other| other != id));
+                    }
+                }
+            }
+        }
+
+        listed
+            .iter()
+            .filter_map(|id| {
+                let companions = context.get(id.as_str())?;
+                let ordered: Vec<_> =
+                    listed.iter().map(String::as_str).filter(|other| companions.contains(other)).collect();
+                (!ordered.is_empty()).then_some((id.as_str(), ordered))
+            })
             .collect()
     }
 
@@ -318,6 +373,136 @@ mod tests {
             surname: surname.map(Into::into),
             title: None,
             title_sex: None,
+        }
+    }
+
+    #[cfg(feature = "collections")]
+    mod description_tests {
+        use super::*;
+
+        fn push(roster: &mut Roster, group: u32, document: u32, block: u32, body: EventBody) {
+            roster.push(group, Position { document, block }, "quote".into(), body);
+        }
+
+        fn introduced(id: &str, name: Name) -> EventBody {
+            EventBody::Introduced { entity: id.into(), name }
+        }
+
+        fn person(id: &str, given: &str) -> EventBody {
+            introduced(id, name(given, Some(given), None))
+        }
+
+        fn alias(id: &str, text: &str) -> EventBody {
+            EventBody::Alias { entity: id.into(), name: name(text, None, None) }
+        }
+
+        fn merge(id: &str, other: &str) -> EventBody {
+            EventBody::SameAs { entity: id.into(), other: other.into() }
+        }
+
+        fn listed(roster: &Roster, number: u32) -> Vec<String> {
+            roster.listed(&ChapterText {
+                number,
+                toc_entry: number,
+                title: String::new(),
+                documents: 0..0,
+                blocks: vec![],
+            })
+        }
+
+        #[test]
+        fn description_context_alias_and_position() {
+            for (mut roster, expected) in [(Roster::for_groups(), vec![("c2", vec!["c1"])]), (Roster::new(), vec![])] {
+                push(&mut roster, 1, 0, 1, person("c1", "Ada"));
+                push(&mut roster, 1, 0, 2, introduced("c2", name("her guide", None, None)));
+                push(&mut roster, 1, 0, 4, person("c3", "Bea"));
+                push(&mut roster, 1, 0, 5, person("c4", "Cleo"));
+                push(&mut roster, 1, 1, 4, alias("c2", "the messenger"));
+                push(&mut roster, 1, 1, 4, EventBody::Appeared { entity: "c1".into() });
+                push(
+                    &mut roster,
+                    1,
+                    1,
+                    4,
+                    EventBody::Relation {
+                        from: "c2".into(),
+                        to: "c4".into(),
+                        kind: RelationKind::Friend,
+                        note: "friends".into(),
+                    },
+                );
+                push(&mut roster, 2, 1, 5, alias("c2", "the courier"));
+                push(&mut roster, 2, 1, 5, person("c5", "Dee"));
+                let listed = listed(&roster, 3);
+                assert_eq!(listed, ["c1", "c2", "c3", "c4", "c5"]);
+                let rows = roster.description_context(&listed);
+                assert_eq!(rows, expected);
+            }
+        }
+
+        #[test]
+        fn description_context_merge_order() {
+            let mut roster = Roster::for_groups();
+            push(&mut roster, 1, 0, 0, person("c1", "Ada"));
+            push(&mut roster, 1, 0, 0, person("c2", "Bea"));
+            push(&mut roster, 1, 0, 2, person("c3", "Beatrice"));
+            push(&mut roster, 1, 0, 1, introduced("c4", name("the guard", None, None)));
+            push(&mut roster, 1, 0, 3, introduced("c5", name("the sentry", None, None)));
+            for (id, given, block) in
+                [("c6", "Cleo", 4), ("c7", "Dee", 5), ("c8", "Eli", 6), ("c9", "Fay", 7), ("c10", "Gus", 3)]
+            {
+                push(&mut roster, 1, 0, block, person(id, given));
+            }
+            push(&mut roster, 1, 0, 3, EventBody::Appeared { entity: "c2".into() });
+            push(&mut roster, 1, 0, 1, EventBody::Appeared { entity: "c3".into() });
+            push(&mut roster, 1, 0, 3, EventBody::Appeared { entity: "c4".into() });
+            push(&mut roster, 2, 0, 10, merge("c4", "c5"));
+            push(&mut roster, 2, 0, 10, merge("c2", "c3"));
+            let listed = listed(&roster, 3);
+            let rows = roster.description_context(&listed);
+            assert_eq!(rows, vec![("c4", vec!["c2", "c10"])]);
+        }
+
+        #[test]
+        fn description_context_promotion() {
+            for by_merge in [false, true] {
+                let mut roster = Roster::for_groups();
+                let title = Name { title: Some("Captain".into()), ..name("Captain", None, None) };
+                push(&mut roster, 1, 0, 0, introduced("c1", title));
+                push(&mut roster, 1, 0, 0, person("c2", "Ada"));
+                assert_eq!(roster.description_context(&listed(&roster, 2)), vec![("c1", vec!["c2"])]);
+
+                if by_merge {
+                    push(&mut roster, 2, 0, 10, person("c3", "Bea"));
+                    push(&mut roster, 2, 0, 10, merge("c3", "c1"));
+                    assert_eq!(roster.shown_rank("c3"), 1);
+                } else {
+                    push(
+                        &mut roster,
+                        2,
+                        0,
+                        10,
+                        EventBody::Named { entity: "c1".into(), name: name("Bea", Some("Bea"), None) },
+                    );
+                }
+                let listed = listed(&roster, 3);
+                let rows = roster.description_context(&listed);
+                assert!(rows.is_empty());
+            }
+        }
+
+        #[test]
+        fn description_context_obeys_listed_order_and_membership() {
+            let mut roster = Roster::for_groups();
+            push(&mut roster, 1, 0, 5, introduced("c1", name("her guide", None, None)));
+            push(&mut roster, 1, 0, 2, introduced("c2", name("the cook", None, None)));
+            push(&mut roster, 1, 0, 5, person("c3", "Ada"));
+            push(&mut roster, 1, 0, 2, person("c4", "Bea"));
+            push(&mut roster, 1, 0, 5, person("c5", "Cleo"));
+            let mut listed = listed(&roster, 2);
+            assert_eq!(listed.pop().as_deref(), Some("c5"));
+            let rows = roster.description_context(&listed);
+            assert_eq!(rows, vec![("c1", vec!["c3"]), ("c2", vec!["c4"])]);
         }
     }
 

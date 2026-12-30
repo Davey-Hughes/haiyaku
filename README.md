@@ -90,13 +90,23 @@ results commit together. Group progress and costs are reported separately
 from the ordinary chapter; standalone books and multi-chapter stories
 take only the ordinary calls.
 
+The first call for a provisional group can show who was recorded in the same
+block as a character when their description first entered the roster. These
+clues come only from accepted events in earlier groups of the same story.
+The current group's text stays at ten blocks. Sharing a block is a clue,
+not proof of a relationship or identity. The model can still assign an
+action to the wrong person or create a duplicate.
+
 Rust callers extracting a selection with ready stories that need provisional
 groups must run `store::migrate` on a pre-v4 library before extraction. The
 CLI migrates automatically.
 
 Use `--replace` to refresh a selected story, including changes to its title
 or chapter titles. Existing stories without provisional data are skipped
-until explicitly refreshed. Title changes to unselected stories are reported
+until explicitly refreshed. Existing cards stay as recorded until the story
+is re-extracted. When the clues change a prompt, it can miss the reply cache,
+and a different reply can change later requests. Replacement can therefore
+incur new model charges. Title changes to unselected stories are reported
 and left pending. Changing the ranges of completed stories or converting an
 already extracted standalone EPUB into a collection requires a fresh database.
 

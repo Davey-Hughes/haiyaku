@@ -7,8 +7,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::collection::{
-    BRIDGE_QUOTE, FRIEND_QUOTE, LANTERN_QUOTE, REVERSAL_QUOTE, plays, single_chapter, single_chapter_with_ending,
-    split_chapter, two_long_stories,
+    BRIDGE_QUOTE, FRIEND_QUOTE, LANTERN_QUOTE, REVERSAL_QUOTE, outlined_book, plays, single_chapter,
+    single_chapter_with_ending, split_chapter, two_long_stories,
 };
 use common::stories::{at, story};
 use haiyaku::collections::{ChapterDraft, Choice, Decision, Edit, Editor, Target};
@@ -293,6 +293,67 @@ fn single_chapter_commits_both_streams() -> haiyaku::Result<()> {
         let evidence = (calls[2..].to_vec(), casts);
         if let Some(prior) = prior.replace(evidence.clone()) {
             assert_eq!(evidence, prior);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn description_context_ignores_completion() -> haiyaku::Result<()> {
+    const INTRO: &str = "Ada met her guide.";
+    let dir = TempDir::new()?;
+    let mut prior = None;
+    for (ending, name) in [("Bea arrived at dusk.", "Bea"), ("Inez arrived at dawn.", "Inez")] {
+        let entries = r##"<li><a href="../plays.xhtml#guides">The guides</a></li>"##;
+        let filler = "<p>The wind blows.</p>".repeat(18);
+        let body = format!(r#"<h2 id="guides">The guides</h2><p>{INTRO}</p>{filler}<p>{ending}</p>"#);
+        let editor = Editor::open(&outlined_book(dir.path(), "guides.epub", entries, &body))?;
+        let mut draft = editor.propose();
+        let id = draft.stories[0].id.clone();
+        draft.apply(Edit::Accept { id: id.clone() })?;
+        let selection = editor.select(&draft, Choice::All)?;
+        let file = &editor.book().sha256;
+        let key = story_key(file, &id)?;
+
+        let ordinary = json!({"characters": [
+            {"ref": "new1", "name": common::epub::name(name, Some(name), None, None, None),
+                "aliases": [], "evidence": ending}
+        ]});
+        let group_one = json!({"characters": [
+            {"ref": "new1", "name": common::epub::name("Ada", Some("Ada"), None, None, None),
+                "aliases": [], "evidence": INTRO},
+            {"ref": "new2", "name": common::epub::name("her guide", None, None, None, None),
+                "aliases": [], "evidence": INTRO}
+        ]});
+        let replies = [ordinary, json!({}), group_one, json!({}), json!({}), json!({})];
+        let backend = RecordingReplay::new(&replies, || {});
+        let options = BatchOptions { cache: None, extracted_at: AT, replace: false };
+        let mut db = common::db();
+        extract_selection(&mut db, &selection, &backend, &options, &mut |_| {})?;
+
+        let calls = backend.calls.into_inner().unwrap();
+        assert_eq!(calls.len(), 6);
+        assert!(calls[4].contains("\nEarlier descriptions (ref | other refs recorded in the same block):\nc2 | c1\n"));
+        for (index, request) in calls.iter().enumerate() {
+            assert_eq!(request.contains("Earlier descriptions"), index == 4, "request {index}");
+            assert_eq!(request.contains(ending), index < 2, "request {index}");
+        }
+
+        let log = read_book(&db, &key)?;
+        let finished = fold_series(std::slice::from_ref(&log), Some(1), &[]);
+        assert_eq!(finished.characters.len(), 1);
+        assert_eq!(finished.characters[0].name.text, name);
+        let mut casts = Vec::new();
+        for (block, size) in [(9, 0), (10, 2), (20, 2)] {
+            let cast = cast_at_block(&db, &tap(file, block), &Scope::Book)?.unwrap();
+            assert_eq!(cast.characters.len(), size, "tap at {block}");
+            casts.push(omit_story_key(cast));
+        }
+        let evidence = (calls[2..].to_vec(), casts);
+        if let Some(prior) = &prior {
+            assert_eq!(&evidence, prior);
+        } else {
+            prior = Some(evidence);
         }
     }
     Ok(())

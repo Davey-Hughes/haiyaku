@@ -98,7 +98,7 @@ mod tests {
     use crate::book::PlacedBlock;
     use crate::extract::roster::Roster;
     use crate::extract::run::{extract_chapters, record};
-    use crate::extract::{check, prompt};
+    use crate::extract::{SYSTEM, check, prompt, reveal_prompt, schema};
     use crate::llm::{Replay, Reply, Request};
     use crate::log::{EventBody, Position};
 
@@ -106,6 +106,8 @@ mod tests {
     const LATE_NAME: &str = "The clerk finally called him Jonas Vale.";
     const FRIEND: &str = "Inez Reed had been his closest friend since school.";
     const REPEATED: &str = "The bell rang across the empty harbour.";
+    const ADA_WITH_GUIDE: &str = "Ada met her guide.";
+    const BEA_WITH_GUIDE: &str = "Bea met her guide.";
 
     #[derive(Debug)]
     struct Capture {
@@ -168,6 +170,51 @@ mod tests {
         json!({ "characters": [character("new1", "The ferryman", None, None, INTRO)] })
     }
 
+    fn guide_introductions(ada: &str, guide: &str, bea: &str) -> Value {
+        json!({ "characters": [
+            character("new1", "Ada", Some("Ada"), None, ada),
+            character("new2", "her guide", None, None, guide),
+            character("new3", "Bea", Some("Bea"), None, bea),
+        ] })
+    }
+
+    #[test]
+    fn description_context_changes_only_the_first_call() {
+        let second = ChapterText { number: 2, ..chapter("A still harbour", &[REPEATED; 10]) };
+        let prompts = |ada, guide, bea| {
+            let first = chapter("", &[ada, bea]);
+            let mut roster = Roster::for_groups();
+            let checked = check(&mut roster, &first, &guide_introductions(ada, guide, bea));
+            assert!(checked.rejected.is_empty());
+            let first_call = prompt(&roster, &second);
+            assert!(check(&mut roster, &second, &json!({})).rejected.is_empty());
+            (first_call, reveal_prompt(&roster, &second))
+        };
+        let (a, reveal_a) = prompts(ADA_WITH_GUIDE, ADA_WITH_GUIDE, "Bea stayed behind.");
+        let (b, reveal_b) = prompts("Ada stayed behind.", BEA_WITH_GUIDE, BEA_WITH_GUIDE);
+        assert!(a.contains("\nc2 | c1\n"));
+        assert_eq!(a.replace("\nc2 | c1\n", "\nc2 | c3\n"), b);
+        assert_eq!(reveal_a, reveal_b);
+        assert!(!reveal_a.contains("Earlier descriptions"));
+        assert_eq!(
+            format!("{SYSTEM}\n---\n{a}---\n{}\n", schema()),
+            include_str!("../../tests/golden/provisional_first_call.txt")
+        );
+    }
+
+    #[test]
+    fn description_context_omits_empty_section() {
+        let first = chapter("", &["Her guide waited."]);
+        let reply = json!({ "characters": [character("new1", "guide", None, None, "Her guide waited.")] });
+        let second = ChapterText { number: 2, ..chapter("A still harbour", &[REPEATED; 10]) };
+        let (mut ordinary, mut groups) = (Roster::new(), Roster::for_groups());
+        for roster in [&mut ordinary, &mut groups] {
+            assert!(check(roster, &first, &reply).rejected.is_empty());
+            assert_eq!(roster.listed(&second), ["c1"]);
+        }
+        assert_eq!(prompt(&groups, &second), prompt(&ordinary, &second));
+    }
+
     fn capture() -> Capture {
         let replies = [
             introduction(),
@@ -215,6 +262,60 @@ mod tests {
         assert!(!prompts_a[1].contains(LATE_NAME));
         let short = chapter("Exactly ten", &[REPEATED; 10]);
         assert_eq!(groups("short", "short", &short, &Replay::new(vec![]), None, &mut |_| {}).unwrap(), None);
+    }
+
+    #[test]
+    fn description_context_keeps_both_choices() {
+        for (quote, reference) in
+            [("Bea met her guide, who had never met Ada.", "new1"), ("Ada lent Bea her guide.", "c2")]
+        {
+            let bea = "Bea stayed behind.";
+            let mut texts = [REPEATED; 41];
+            texts[0] = ADA_WITH_GUIDE;
+            texts[1] = bea;
+            texts[30] = quote;
+            let replies = [
+                guide_introductions(ADA_WITH_GUIDE, ADA_WITH_GUIDE, bea),
+                json!({}),
+                json!({ "relations": [{
+                    "from": "c1", "to": "c2", "kind": "mentor", "note": "her guide", "evidence": ADA_WITH_GUIDE,
+                }] }),
+                json!({}),
+                json!({}),
+                json!({}),
+                json!({ "characters": [character(reference, "her guide", None, None, quote)] }),
+                json!({}),
+            ];
+            let source = Capture {
+                replay: Replay::new(replies.map(|reply| reply.to_string()).into()),
+                prompts: RefCell::default(),
+            };
+            let mut rejected = Vec::new();
+            let story = chapter("The guides", &texts);
+            let data = groups("story", "guides", &story, &source, None, &mut |group| rejected.push(group.rejected))
+                .unwrap()
+                .unwrap();
+            let prompts = source.prompts.into_inner();
+            assert_eq!(prompts.len(), 8);
+            for (index, prompt) in prompts.iter().enumerate() {
+                let has_clue = [2, 4, 6].contains(&index);
+                assert_eq!(prompt.contains("Earlier descriptions"), has_clue, "request {index}");
+                assert_eq!(prompt.contains("\nc2 | c1\n"), has_clue, "request {index}");
+                if has_clue {
+                    assert!(!prompt.contains(ADA_WITH_GUIDE), "request {index} repeated earlier prose");
+                }
+            }
+            assert_eq!(rejected, [0, 1, 0, 0]);
+            assert_eq!(data.counts, [3, 0, 0, 1]);
+            assert!(!data.events.iter().any(|event| matches!(&event.body, EventBody::Relation { .. })));
+            let event = data.events.last().unwrap();
+            assert_eq!((event.chapter, &event.at), (4, &story.blocks[30].at));
+            if reference == "new1" {
+                assert!(matches!(&event.body, EventBody::Introduced { entity, .. } if entity == "c4"));
+            } else {
+                assert!(matches!(&event.body, EventBody::Appeared { entity } if entity == "c2"));
+            }
+        }
     }
 
     #[test]
