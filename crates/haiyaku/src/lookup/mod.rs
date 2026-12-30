@@ -1,8 +1,10 @@
-//! Which characters a text names: the look-up behind a reader's tap on a word, given a cast and the text from
-//! the start of the tapped word on. It reads nothing but the two, so the only names it knows are those the cast
-//! carries, and a name the book gives only after the reader's position does not match.
+//! Which characters a text names at its start or at a tapped word. The look-up only knows the names in the
+//! supplied cast.
 
+mod at;
 mod particles;
+
+pub use at::{LocatedMention, TapMatches, characters_named_at};
 
 use std::cmp::Reverse;
 use std::iter;
@@ -31,7 +33,7 @@ pub struct Mention<'a> {
     /// The name that matched, or that carries the given name or surname that did: the shown name or an alias.
     pub name: &'a Name,
     pub part: NamePart,
-    /// The match is `text[..len]`.
+    /// Match length in UTF-8 bytes. For [`characters_named`], the match is `text[..len]`.
     pub len: usize,
 }
 
@@ -102,9 +104,26 @@ pub struct Mention<'a> {
 pub fn characters_named<'a>(cast: &'a Cast, text: &str) -> Vec<Mention<'a>> {
     let candidates: Vec<_> = cast.characters.iter().map(|character| (character, candidates(character))).collect();
     let longest = candidates.iter().flat_map(|(_, of)| of).map(|candidate| candidate.written.len()).max().unwrap_or(0);
+    let words = prepare_words(text, word_spans(text).take(longest));
+
+    let best: Vec<_> = candidates.iter().filter_map(|(character, of)| best_match(character, of, &words)).collect();
+    let most = best.iter().map(|(length, _)| *length).max();
+    let mut mentions: Vec<_> =
+        best.into_iter().filter(|(length, _)| Some(*length) == most).map(|(_, mention)| mention).collect();
+    // Stable, so characters last seen in the same chapter keep the cast's order.
+    mentions.sort_by_key(|mention| recency(cast, mention.character));
+    mentions
+}
+
+fn recency(cast: &Cast, character: &Character) -> Reverse<(Option<usize>, u32)> {
+    let last = &character.last;
+    Reverse((cast.books.iter().position(|book| *book == last.book), last.chapter))
+}
+
+fn prepare_words<'t>(text: &'t str, spans: impl IntoIterator<Item = (usize, &'t str)>) -> Vec<Word<'t>> {
     let mut previous_end = None;
-    let words: Vec<_> = word_spans(text)
-        .take(longest)
+    spans
+        .into_iter()
         .map(|(start, written)| {
             let between = previous_end.map_or("", |end| &text[end..start]);
             previous_end = Some(start + written.len());
@@ -116,18 +135,7 @@ pub fn characters_named<'a>(cast: &'a Cast, text: &str) -> Vec<Mention<'a>> {
                 reduced: reduce(written),
             }
         })
-        .collect();
-
-    let best: Vec<_> = candidates.iter().filter_map(|(character, of)| best_match(character, of, &words)).collect();
-    let most = best.iter().map(|(length, _)| *length).max();
-    let mut mentions: Vec<_> =
-        best.into_iter().filter(|(length, _)| Some(*length) == most).map(|(_, mention)| mention).collect();
-    // Stable, so characters last seen in the same chapter keep the cast's order.
-    mentions.sort_by_key(|mention| {
-        let last = &mention.character.last;
-        Reverse((cast.books.iter().position(|book| *book == last.book), last.chapter))
-    });
-    mentions
+        .collect()
 }
 
 /// A word of the text: the byte offset it starts at, the marks between it and the word before, whether what lies
@@ -229,7 +237,7 @@ fn too_common_alone(name: &Name) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Length {
     words: usize,
-    /// The match is `text[..bytes]`.
+    /// The length in bytes from the match's origin.
     bytes: usize,
     /// A family's plural counts toward `bytes`, so at "Fields" the Field family would tie with Ann Fields, whose
     /// surname the word is as written.
@@ -246,7 +254,7 @@ fn best_match<'a>(
     candidates
         .iter()
         .filter_map(|candidate| {
-            let length = candidate.length_in(words)?;
+            let length = candidate.length_in(words, 0)?;
             let mention = Mention { character, name: candidate.name, part: candidate.part, len: length.bytes };
             Some((length, mention))
         })
@@ -255,8 +263,8 @@ fn best_match<'a>(
 }
 
 impl Candidate<'_> {
-    /// The length of the match this candidate makes, when it starts the text whose first words are `words`.
-    fn length_in(&self, words: &[Word]) -> Option<Length> {
+    /// The length of a match at the first of `words`, including any bytes between `origin` and that word.
+    fn length_in(&self, words: &[Word], origin: usize) -> Option<Length> {
         let matched = words.get(..self.written.len())?;
         let (last, before) = matched.split_last()?;
         if before.iter().zip(&self.reduced).any(|(word, reduced)| word.reduced != *reduced) {
@@ -282,7 +290,7 @@ impl Candidate<'_> {
             return None;
         }
         let (covered, plural) = self.ends_in(last)?;
-        Some(Length { words: self.written.len(), bytes: last.start + covered, without_plural: !plural })
+        Some(Length { words: self.written.len(), bytes: last.start + covered - origin, without_plural: !plural })
     }
 
     /// How many bytes of `word`, the text's word in the place of the candidate's last, the match covers, and
@@ -335,16 +343,20 @@ impl Candidate<'_> {
     /// The ending is judged on the reduced word, so that a surname written in capitals ends as it does in lower
     /// case.
     fn endings(&self) -> &'static [&'static str] {
-        let family = self.part == NamePart::Surname && self.written.last().is_some_and(|last| has_case(last));
-        let sibilant =
-            self.reduced.last().is_some_and(|last| ["s", "x", "z", "ch", "sh"].iter().any(|end| last.ends_with(end)));
-        if !family {
-            &[""]
-        } else if sibilant {
-            &["", "s", "es"]
-        } else {
-            &["", "s"]
+        match (self.part, self.written.last(), self.reduced.last()) {
+            (NamePart::Surname, Some(last), Some(reduced)) => family_endings(last, reduced),
+            _ => &[""],
         }
+    }
+}
+
+fn family_endings(last: &str, reduced: &str) -> &'static [&'static str] {
+    if !has_case(last) {
+        &[""]
+    } else if ["s", "x", "z", "ch", "sh"].iter().any(|end| reduced.ends_with(end)) {
+        &["", "s", "es"]
+    } else {
+        &["", "s"]
     }
 }
 

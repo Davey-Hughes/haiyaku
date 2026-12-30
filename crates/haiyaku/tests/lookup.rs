@@ -1,13 +1,17 @@
-//! The look-up of the characters a text names at its start, over casts of invented names.
+//! The look-up of the characters a text names at its start or at a tap, over casts of invented names.
 
 mod common;
+
+use std::ops::Range;
 
 use NamePart::{Given, Surname, Whole};
 use common::{db, keeper, keepers_links, keepers_logs, keepers_return};
 use haiyaku::fold::{Cast, EntityKey, fold_book};
 use haiyaku::log::{BookLog, Event, EventBody, Name, Position, Sex};
 use haiyaku::store::write_book;
-use haiyaku::{NamePart, Scope, cast_at, characters_named, fold_series};
+use haiyaku::{
+    LocatedMention, NamePart, Scope, TapMatches, cast_at, characters_named, characters_named_at, fold_series,
+};
 
 /// The cast of [`keeper`]'s book with these events in place of its own, each given with its chapter, for a reader
 /// who has finished chapter 3.
@@ -86,6 +90,209 @@ fn korean() -> Cast {
         (2, alias("ned", titled("씨", Some(Sex::Male), name("모건 씨", None, Some("모건"))))),
         (3, appeared("ada")),
     ])
+}
+
+fn located<'a>(matched: &LocatedMention<'a>) -> (&'a str, Range<usize>) {
+    (matched.mention.character.key.id.as_str(), matched.start..matched.start + matched.mention.len)
+}
+
+fn direct<'a>(cast: &'a Cast, text: &str, offset: usize) -> (&'a str, Range<usize>) {
+    let TapMatches::Direct(matched) = characters_named_at(cast, text, offset) else {
+        panic!("expected a direct match at {offset} in {text:?}");
+    };
+    located(&matched)
+}
+
+fn choices<'a>(cast: &'a Cast, text: &str, offset: usize) -> Vec<&'a str> {
+    let TapMatches::Possible(matches) = characters_named_at(cast, text, offset) else {
+        panic!("expected possibilities at {offset} in {text:?}");
+    };
+    matches.iter().map(|matched| matched.mention.character.key.id.as_str()).collect()
+}
+
+#[test]
+fn full_name_from_either_word() {
+    for offset in [4, 8] {
+        assert_eq!(direct(&english(), "… Ned Marsh", offset), ("ned", 4..13));
+    }
+}
+
+#[test]
+fn surname_choices() {
+    assert_eq!(choices(&english(), "Marsh", 0), ["ada", "ned"]);
+    assert_eq!(choices(&english(), "Ned. Marsh", 5), ["ada", "ned"]);
+    assert_eq!(choices(&english(), "Marshes", 0), ["ada", "ned"]);
+}
+
+#[test]
+fn particle_and_offset() {
+    assert_eq!(direct(&korean(), "에이다 모건은", 10), ("ada", 0..16));
+    for offset in [1, 3, 9, 16, 19, usize::MAX] {
+        assert!(matches!(characters_named_at(&korean(), "에이다 모건은", offset), TapMatches::None));
+    }
+}
+
+#[test]
+fn before_full_name() {
+    let mut events = vec![
+        (1, introduced("ada", name("Ada Marsh", Some("Ada"), Some("Marsh")))),
+        (1, alias("ada", name("Marsh", None, Some("Marsh")))),
+    ];
+    let cast = cast_of(events.clone());
+    assert_eq!(choices(&cast, "Ned Marsh", 4), ["ada"]);
+    assert_eq!(choices(&cast, "Marsh", 0), ["ada"]);
+    assert_eq!(choices(&cast, "Marshes", 0), ["ada"]);
+    let TapMatches::Possible(matches) = characters_named_at(&cast, "Marsh", 0) else {
+        panic!("expected the whole surname alias to be a possibility");
+    };
+    assert_eq!(matches[0].mention.part, Whole);
+
+    events.push((2, introduced("ned", name("Ned Marsh", Some("Ned"), Some("Marsh")))));
+    assert_eq!(direct(&cast_of(events), "Ned Marsh", 4), ("ned", 0..9));
+}
+
+#[test]
+fn stored_surname_plural_is_a_possibility_for_one_bearer() {
+    let cast = cast_of(vec![
+        (1, introduced("ada", name("Ada Marsh", Some("Ada"), Some("Marsh")))),
+        (1, alias("ada", name("Marshes", None, Some("Marsh")))),
+    ]);
+    assert_eq!(choices(&cast, "Marshes", 0), ["ada"]);
+    assert_eq!(found(&cast, "Marshes"), [("ada", Whole, "Marshes", 7)]);
+}
+
+#[test]
+fn stored_korean_family_alias_keeps_the_surname_choices() {
+    for (stored, len) in [("모건네", 9), ("모건네는", 12)] {
+        let mut events = vec![
+            (1, introduced("ada", name("에이다 모건", Some("에이다"), Some("모건")))),
+            (1, alias("ada", name(stored, None, Some("모건")))),
+        ];
+        let one = cast_of(events.clone());
+        events.push((2, introduced("ned", name("네드 모건", Some("네드"), Some("모건")))));
+        let two = cast_of(events);
+
+        for (cast, expected) in [(&two, &[("ned", 4..10), ("ada", 4..10)][..]), (&one, &[("ada", 4..10)][..])] {
+            for text in ["모건네", "모건네는"] {
+                let matches = characters_named_at(cast, &format!("… {text}"), 4);
+                let TapMatches::Possible(matches) = matches else {
+                    panic!("expected surname choices for {text} with stored {stored}, got {matches:?}");
+                };
+                assert_eq!(matches.iter().map(located).collect::<Vec<_>>(), expected);
+                assert!(matches.iter().all(|matched| matched.mention.part == Surname));
+            }
+            assert_eq!(found(cast, stored), [("ada", Whole, stored, len)]);
+            assert_eq!(found(cast, "모건네는"), [("ada", Whole, stored, len)]);
+        }
+        for text in ["모건네에게도", "모건네은", "모건네는도"] {
+            assert_eq!(characters_named_at(&two, text, 0), TapMatches::None, "{stored}: {text}");
+        }
+    }
+}
+
+#[test]
+fn explicit_korean_given_name_evidence_keeps_a_family_like_name_direct() {
+    for (stored, given, len) in [("모건네", "네", 9), ("모건네는", "네는", 12)] {
+        let cast = cast_of(vec![
+            (1, introduced("ada", name(stored, Some(given), Some("모건")))),
+            (2, introduced("ned", name("네드 모건", Some("네드"), Some("모건")))),
+        ]);
+        assert_eq!(direct(&cast, "모건네는", 0), ("ada", 0..len));
+    }
+}
+
+#[test]
+fn stored_korean_alias_without_a_valid_family_ending_is_an_exact_match() {
+    for (stored, len) in [("모건네은", 12), ("모건으로", 12)] {
+        let cast = cast_of(vec![
+            (1, introduced("ada", name("에이다 모건", Some("에이다"), Some("모건")))),
+            (1, alias("ada", name(stored, None, Some("모건")))),
+            (2, introduced("ned", name("네드 모건", Some("네드"), Some("모건")))),
+        ]);
+        assert_eq!(direct(&cast, stored, 0), ("ada", 0..len));
+    }
+}
+
+#[test]
+fn stored_alias_of_run_on_surname_is_an_exact_match() {
+    let cast = cast_of(vec![
+        (1, introduced("ada", name("Ada A山", Some("Ada"), Some("A山")))),
+        (1, alias("ada", name("A山s", None, Some("A山")))),
+    ]);
+    let matches = characters_named_at(&cast, "A山s", 0);
+    let TapMatches::Direct(matched) = matches else {
+        panic!("expected a direct match, got {matches:?}");
+    };
+    assert_eq!(matched.mention.part, Whole);
+    assert_eq!(located(&matched), ("ada", 0..5));
+}
+
+#[test]
+fn stored_surname_plural_keeps_all_bearers() {
+    let cast = cast_of(vec![
+        (1, introduced("ada", name("Ada Marsh", Some("Ada"), Some("Marsh")))),
+        (1, alias("ada", name("Marshes", None, Some("Marsh")))),
+        (2, introduced("ned", name("Ned Marsh", Some("Ned"), Some("Marsh")))),
+    ]);
+    assert_eq!(found(&cast, "Marshes"), [("ada", Whole, "Marshes", 7)]);
+    assert_eq!(choices(&cast, "Marshes", 0), ["ned", "ada"]);
+}
+
+#[test]
+fn stored_surname_plural_loses_to_a_true_exact_surname() {
+    let cast = cast_of(vec![
+        (1, introduced("ada", name("Ada Marsh", Some("Ada"), Some("Marsh")))),
+        (1, alias("ada", name("Marshes", None, Some("Marsh")))),
+        (2, introduced("cam", name("Cam Marshes", Some("Cam"), Some("Marshes")))),
+    ]);
+    assert_eq!(choices(&cast, "Marshes", 0), ["cam"]);
+    assert_eq!(found(&cast, "Marshes"), [("cam", Surname, "Cam Marshes", 7), ("ada", Whole, "Marshes", 7)]);
+}
+
+#[test]
+fn stored_surname_plural_of_several_words_keeps_all_bearers() {
+    let cast = cast_of(vec![
+        (1, introduced("ada", name("Ada Le Fay", Some("Ada"), Some("Le Fay")))),
+        (1, alias("ada", name("Le Fays", None, Some("Le Fay")))),
+        (2, introduced("ned", name("Ned Le Fay", Some("Ned"), Some("Le Fay")))),
+    ]);
+    for offset in [0, 3] {
+        assert_eq!(choices(&cast, "Le Fays", offset), ["ned", "ada"]);
+    }
+    assert_eq!(found(&cast, "Le Fays"), [("ada", Whole, "Le Fays", 7)]);
+}
+
+#[test]
+fn description_before_selection() {
+    let descriptions = vec![
+        (1, introduced("keeper", name("the keeper", None, None))),
+        (1, alias("keeper", name("Ned Marsh arrived", None, None))),
+    ];
+    let cast = cast_of(descriptions.clone());
+    assert!(matches!(characters_named_at(&cast, "the keeper", 4), TapMatches::None));
+    assert!(matches!(characters_named_at(&cast, "Ned Marsh arrived", 4), TapMatches::None));
+
+    let cast =
+        cast_of([descriptions, vec![(1, introduced("ned", name("Ned Marsh", Some("Ned"), Some("Marsh"))))]].concat());
+    assert_eq!(direct(&cast, "Ned Marsh arrived", 4), ("ned", 0..9));
+    assert_eq!(found(&cast, "Ned Marsh arrived"), [("keeper", Whole, "Ned Marsh arrived", 17)]);
+}
+
+#[test]
+fn equal_spans() {
+    let cast = cast_of(vec![
+        (1, introduced("elder", name("Lee Kim", Some("Lee"), Some("Kim")))),
+        (1, introduced("younger", name("Lee Kim", Some("Lee"), Some("Kim")))),
+        (1, introduced("sun", name("Kim Sun", Some("Kim"), Some("Sun")))),
+        (1, alias("elder", name("Lee Kim", Some("Lee"), Some("Kim")))),
+        (1, alias("elder", name("LEE KIM", Some("LEE"), Some("KIM")))),
+        (1, alias("elder", name("Kim Sun", Some("Kim"), Some("Sun")))),
+    ]);
+    let TapMatches::Possible(matches) = characters_named_at(&cast, "Lee Kim Sun", 4) else {
+        panic!("expected all tied characters");
+    };
+    assert_eq!(matches.iter().map(located).collect::<Vec<_>>(), [("elder", 0..7), ("younger", 0..7), ("sun", 4..11)]);
+    assert_eq!(matches[0].mention.name.text, "Lee Kim");
 }
 
 #[test]

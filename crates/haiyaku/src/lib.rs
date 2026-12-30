@@ -26,5 +26,5 @@ mod words;
 
 pub use cast::{Scope, cast_at, cast_at_block, fold_series};
 pub use error::{Error, Result};
-pub use lookup::{Mention, NamePart, characters_named};
+pub use lookup::{LocatedMention, Mention, NamePart, TapMatches, characters_named, characters_named_at};
 pub use store::{StoryAt, Tap, story_at};

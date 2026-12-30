@@ -260,6 +260,16 @@ libraries, use the last finished chapter. A series lookup also includes
 earlier books or stories in the selected order; cross-book links to the
 current story do not take effect during a provisional lookup.
 
+For a name tap, pass that cast, the whole text block and the tapped word's
+starting UTF-8 byte offset to `characters_named_at`. A known full name can
+match from either word. `TapMatches::Direct` gives one match;
+`TapMatches::Possible` gives all tied characters in display order, with
+no preferred answer. A bare surname gives possibilities even with only
+one known bearer. The match range is `start..start + mention.len` in
+bytes. Names with neither a given name nor a surname label are ignored.
+The function uses only the supplied cast, so use the reader's cutoff.
+These matches cannot identify every mention in prose.
+
 For a collection, the document-only calls `cast_at` and
 `store::finished_chapters` require every block in a nonempty document to
 have the same story and cutoff, even when passed a story's log key.

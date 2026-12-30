@@ -1,6 +1,6 @@
 # Status
 
-Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-29.
+Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-30.
 
 ## Where it stands
 
@@ -551,9 +551,13 @@ owner's call.
   it marks a Korean verb form that begins like a Hangul name. Telling a bare
   surname, or another person's title and surname, apart by who it is needs
   haiyaku to answer, for a text, which character each mention in it names;
-  then taiyaku's reader asks for it (taiyaku's O543, taiyaku PR #308). Not
-  decided: the API's shape, and how a mention that fits several characters,
-  such as a surname a family shares, is told apart.
+  then taiyaku's reader asks for it (taiyaku's O543, taiyaku PR #308).
+  `characters_named_at` handles an individual tap in a block, looking
+  left as well as right. It uses the caller's cast and cutoff, ignores
+  unlabelled descriptions and offers all equally strong matches as
+  choices, including a bare surname with only one known bearer.
+  Matching every mention and resolving ambiguous referents in prose
+  remain open; reader adoption is separate.
 - O34: Closed: where a name holds white space alone between two words, the
   look-up also reads one hyphen with no white space on either side, so the
   book's "Mary-Jane Holt" names a cast's Mary Jane Holt, while a dash ("--" or
