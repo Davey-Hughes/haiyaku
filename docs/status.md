@@ -1,6 +1,6 @@
 # Status
 
-Where haiyaku stands, what is decided, and what comes next. Updated 2026-12-30.
+Where haiyaku stands, what is decided, and what comes next. Updated 2027-01-01.
 
 ## Where it stands
 
@@ -99,6 +99,21 @@ this story and add no story prose to the ten-block window. Sharing a block
 does not establish a relationship, and neither clue establishes identity.
 The model can still pick the wrong person, create a duplicate card, or join
 two distinct people.
+When a reply repeats a character's exact unlabelled display name with a
+supported given name or surname, extraction records the label at that
+chapter or group. Earlier casts stay unchanged. In a single-chapter
+story, a label learned in the second group is available at block 20;
+a tap on the bare surname remains a possible match after a fuller name
+takes over if the original card learned the label on its own exact display
+text, even in the same reply. Merging an ordinary name into a card does not
+replace its earlier title-only alias; a qualifying upgrade keeps compatible
+earlier title information, including title sex recorded alone. A personal
+label cannot reuse the title or any whole word within its span, even when
+the title crosses a word break and touches the name, as in `Dr. Col山田`.
+In unspaced text, one supported occurrence entirely outside the title is
+enough. A syllabic ending does not let `Tone山田` start inside `Stone山田`.
+An existing extraction needs `--replace` to gain the label, and the reply
+must supply it.
 Existing cards stay as recorded until re-extraction. With `--replace`,
 changed prompts can miss the reply cache and a different reply can change
 later requests, incurring new charges.

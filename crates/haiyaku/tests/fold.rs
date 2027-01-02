@@ -5,6 +5,7 @@ mod common;
 use common::{keeper, keepers_light, keepers_return, texts};
 use haiyaku::fold::{Cast, ChapterRef, Character, EntityKey, Fact, Folder, Relation, fold_book};
 use haiyaku::log::{BookLog, Event, EventBody, Name, Position, RelationKind, Sex};
+use haiyaku::{TapMatches, characters_named_at};
 
 fn key(log: &BookLog, id: &str) -> EntityKey {
     EntityKey { book: log.book.sha256.clone(), id: id.into() }
@@ -437,6 +438,176 @@ fn of_one_text_the_first_labelled_name_is_kept_whenever_the_merge_comes() {
         let folded = character(&cast, &ada);
         assert_eq!(folded.name, mrs_marsh);
         assert_eq!(folded.aliases, [described("the keeper"), proper("Marsh", None, Some("Marsh"))]);
+    }
+}
+
+#[test]
+fn a_named_first_personal_label_survives_merging_into_a_fuller_name() {
+    let mrs_alder = Name { title: Some("Mrs".into()), title_sex: Some(Sex::Female), ..described("Mrs Alder") };
+    let learned = Name { surname: Some("Alder".into()), ..mrs_alder.clone() };
+    let earlier_personal = Name { given: Some("Alder".into()), ..mrs_alder.clone() };
+    let alias = |entity: &str, name: Name| EventBody::Alias { entity: entity.into(), name };
+    let captain = Name { title: Some("Captain".into()), ..described("Captain Finch") };
+    for (first_alder, expected) in [(&mrs_alder, &learned), (&earlier_personal, &earlier_personal)] {
+        let log = keeper_with(vec![
+            (1, EventBody::Introduced { entity: "ada".into(), name: proper("Ada Finch", Some("Ada"), Some("Finch")) }),
+            (1, alias("ada", first_alder.clone())),
+            (1, alias("ada", captain.clone())),
+            (2, EventBody::Introduced { entity: "alder".into(), name: mrs_alder.clone() }),
+            (2, alias("alder", Name { surname: Some("Finch".into()), ..captain.clone() })),
+            (3, EventBody::Named { entity: "alder".into(), name: learned.clone() }),
+        ]);
+        for (survivor, other) in [("ada", "alder"), ("alder", "ada")] {
+            for merge_after in [5, 6] {
+                let mut folder = Folder::new();
+                folder.start_book(&log.book.sha256);
+                for event in &log.events {
+                    folder.apply(event);
+                    if event.seq == merge_after {
+                        folder.merge(&key(&log, survivor), &key(&log, other));
+                    }
+                }
+                let cast = folder.finish();
+                let folded = character(&cast, &key(&log, survivor));
+                assert_eq!(folded.name.text, "Ada Finch");
+                assert_eq!(folded.aliases, [expected.clone(), captain.clone()], "merge after event {merge_after}");
+            }
+        }
+    }
+}
+
+#[test]
+fn first_personal_label_keeps_compatible_earlier_title_metadata() {
+    let title_only = Name { title: Some("Mrs".into()), title_sex: Some(Sex::Female), ..described("Mrs Alder") };
+    let surname = proper("Mrs Alder", None, Some("Alder"));
+    let conflicting_title = Name { title: Some("Mrs.".into()), title_sex: Some(Sex::Male), ..surname.clone() };
+    let conflicting_label = proper("Mrs Alder", Some("Mrs"), None);
+    let sex_only = Name { title_sex: Some(Sex::Female), ..described("Mrs Alder") };
+    for (earlier, learned, expected) in [
+        (&title_only, surname.clone(), Name { surname: Some("Alder".into()), ..title_only.clone() }),
+        (
+            &title_only,
+            Name { title: Some("Mrs.".into()), ..surname.clone() },
+            Name { title: Some("Mrs.".into()), title_sex: Some(Sex::Female), ..surname.clone() },
+        ),
+        (&title_only, conflicting_title.clone(), conflicting_title.clone()),
+        (&title_only, conflicting_label.clone(), conflicting_label),
+        (&sex_only, surname.clone(), Name { title_sex: Some(Sex::Female), ..surname.clone() }),
+        (&sex_only, conflicting_title.clone(), conflicting_title),
+    ] {
+        let log = keeper_with(vec![
+            (1, EventBody::Introduced { entity: "ada".into(), name: proper("Ada Finch", Some("Ada"), Some("Finch")) }),
+            (1, EventBody::Alias { entity: "ada".into(), name: earlier.clone() }),
+            (2, introduced("alder", "Mrs Alder")),
+            (3, EventBody::Named { entity: "alder".into(), name: learned }),
+            (4, same_as("ada", "alder")),
+        ]);
+        let ada = key(&log, "ada");
+        let before = fold_book(&log, 3);
+        assert_eq!(character(&before, &ada).aliases, std::slice::from_ref(earlier));
+        let after = fold_book(&log, 4);
+        assert_eq!(character(&after, &ada).aliases, [expected]);
+    }
+}
+
+#[test]
+fn first_personal_label_must_upgrade_the_original_cards_display() {
+    let title_only = Name { title: Some("Mrs".into()), title_sex: Some(Sex::Female), ..described("Mrs Alder") };
+    let learned = Name { surname: Some("Alder".into()), ..title_only.clone() };
+    let ordinary = proper("Mrs Alder", Some("Mrs"), None);
+    let ada = proper("Ada Finch", Some("Ada"), Some("Finch"));
+    for (original, later, expected, merge_ordinary) in [
+        (described("the keeper"), proper("Mrs Alder", None, Some("Alder")), &title_only, false),
+        (described("the keeper"), learned.clone(), &title_only, false),
+        (title_only.clone(), learned.clone(), &learned, true),
+    ] {
+        let log = keeper_with(vec![
+            (1, EventBody::Introduced { entity: "ada".into(), name: ada.clone() }),
+            (1, EventBody::Alias { entity: "ada".into(), name: title_only.clone() }),
+            (1, introduced("other", "the visitor")),
+            // Neither an alias nor a later ordinary Named of that alias upgrades the visitor's display.
+            (1, EventBody::Alias { entity: "other".into(), name: title_only.clone() }),
+            (2, EventBody::Named { entity: "other".into(), name: ordinary.clone() }),
+            (2, EventBody::Introduced { entity: "alder".into(), name: original.clone() }),
+            (3, EventBody::Named { entity: "alder".into(), name: later }),
+        ]);
+        for (survivor, other) in [("ada", "alder"), ("alder", "ada")] {
+            for merge_after in [6, 7] {
+                let mut folder = Folder::new();
+                folder.start_book(&log.book.sha256);
+                let ada_key = key(&log, "ada");
+                let survivor = key(&log, survivor);
+                let other = key(&log, other);
+                for event in &log.events {
+                    folder.apply(event);
+                    if merge_ordinary && event.seq == 5 {
+                        folder.merge(&ada_key, &key(&log, "other"));
+                    }
+                    if event.seq == merge_after {
+                        folder.merge(&survivor, &other);
+                    }
+                }
+                let before = fold_book(&log, 1);
+                assert_eq!(characters_named_at(&before, "Alder waited.", 0), TapMatches::None);
+                let cast = folder.finish();
+                let folded = character(&cast, &survivor);
+                assert_eq!(folded.name, ada);
+                assert_eq!(
+                    folded.aliases.iter().find(|name| name.text == "Mrs Alder"),
+                    Some(expected),
+                    "original: {}; survivor: {}; merge after event {merge_after}",
+                    original.text,
+                    survivor.id,
+                );
+                let tap = characters_named_at(&cast, "Alder waited.", 0);
+                if expected.surname.is_some() {
+                    let TapMatches::Possible(matches) = tap else { panic!("expected a bare surname match") };
+                    assert_eq!(matches.len(), 1);
+                    assert_eq!(matches[0].mention.character.key, survivor);
+                } else {
+                    assert_eq!(tap, TapMatches::None);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn first_personal_label_cannot_reuse_an_original_display_after_an_ordinary_name() {
+    let title_only = Name { title: Some("Mrs".into()), ..described("Mrs Alder") };
+    let log = keeper_with(vec![
+        (1, EventBody::Introduced { entity: "ada".into(), name: proper("Ada Finch", Some("Ada"), Some("Finch")) }),
+        (1, EventBody::Alias { entity: "ada".into(), name: title_only.clone() }),
+        (1, introduced("alder", "Mrs Alder")),
+        (2, EventBody::Named { entity: "alder".into(), name: proper("Al", Some("Al"), None) }),
+        (3, same_as("ada", "alder")),
+        (3, EventBody::Named { entity: "alder".into(), name: proper("Mrs Alder", None, Some("Alder")) }),
+    ]);
+    let cast = fold_book(&log, 3);
+    let folded = character(&cast, &key(&log, "ada"));
+    assert_eq!(folded.aliases, [title_only, proper("Al", Some("Al"), None)]);
+    assert_eq!(characters_named_at(&cast, "Alder waited.", 0), TapMatches::None);
+}
+
+#[test]
+fn first_personal_label_uses_the_original_books_display_after_a_link() {
+    let title_only = Name { title: Some("Mrs".into()), ..described("Mrs Alder") };
+    let learned = Name { surname: Some("Alder".into()), ..title_only.clone() };
+    let earlier = keeper_with(vec![
+        (1, EventBody::Introduced { entity: "ada".into(), name: proper("Ada Finch", Some("Ada"), Some("Finch")) }),
+        (1, EventBody::Alias { entity: "ada".into(), name: title_only.clone() }),
+    ]);
+    for (original, expected) in [("Mrs Alder", &learned), ("the keeper", &title_only)] {
+        let later = with_events(
+            keepers_return(),
+            vec![
+                (1, introduced("ada", original)),
+                (2, EventBody::Named { entity: "ada".into(), name: learned.clone() }),
+            ],
+        );
+        let cast = fold_linked(&earlier, &later, &[("ada", "ada")], 1);
+        let folded = character(&cast, &key(&earlier, "ada"));
+        assert_eq!(folded.aliases.iter().find(|name| name.text == "Mrs Alder"), Some(expected), "{original}");
     }
 }
 

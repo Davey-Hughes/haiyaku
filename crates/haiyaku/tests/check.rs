@@ -14,6 +14,7 @@ use haiyaku::book::ChapterText;
 use haiyaku::extract::{Outcome, Rejected, Roster, check, check_reveals, reveal_schema, schema};
 use haiyaku::fold::{Cast, Folder};
 use haiyaku::log::{Entity, EntityKind, Event, EventBody, Name, Position, RelationKind, Sex};
+use haiyaku::{TapMatches, characters_named_at};
 use serde_json::{Value, json};
 
 /// A name with no part labelled, as a description is written.
@@ -318,6 +319,439 @@ fn named_upgrades_a_description() {
     assert_eq!(cast.characters.len(), 1);
     assert_eq!(cast.characters[0].name.text, "Ada Marsh");
     assert_eq!(texts(&cast.characters[0].aliases), ["the keeper"]);
+}
+
+#[test]
+fn first_personal_label_on_the_displayed_name() {
+    for (given, surname, as_alias) in
+        [(None, Some("Alder"), false), (None, Some("Alder"), true), (Some("Alder"), None, false)]
+    {
+        let mut roster = Roster::new();
+        let first = chapter_text(1, 1, &["Mrs Alder carried a lantern."]);
+        let unlabelled = name("Mrs Alder", None, None, Some("Mrs"), Some("female"));
+        check(
+            &mut roster,
+            &first,
+            &reply(&[character("alder", unlabelled.clone(), &[], "Mrs Alder carried a lantern")]),
+        );
+        assert_eq!(cast(&roster).characters[0].name, stored("Mrs Alder", None, None, Some("Mrs"), Some(Sex::Female)));
+
+        let labelled = name("Mrs Alder", given, surname, None, None);
+        let evidence = "She hung the lantern by the door";
+        let blocks = ["Mrs Alder stopped at the cottage.", evidence];
+        let returning = if as_alias {
+            character("c1", unlabelled.clone(), std::slice::from_ref(&labelled), evidence)
+        } else {
+            character("c1", labelled.clone(), &[], evidence)
+        };
+        let outcome = check(&mut roster, &chapter_text(2, 2, &blocks), &reply(&[returning]));
+        let expected = stored("Mrs Alder", given, surname, Some("Mrs"), Some(Sex::Female));
+        assert_eq!(
+            outcome.events,
+            [
+                event(2, 2, at(2, 1), evidence, appeared("c1")),
+                event(3, 2, at(2, 0), "Mrs Alder", named("c1", expected.clone())),
+            ],
+            "given: {given:?}, surname: {surname:?}, as alias: {as_alias}"
+        );
+
+        for (chapter, repeated) in [(3, labelled), (4, unlabelled)] {
+            let outcome = check(
+                &mut roster,
+                &chapter_text(chapter, chapter, &blocks),
+                &reply(&[character("c1", repeated, &[], evidence)]),
+            );
+            assert_eq!(bodies(&outcome.events), [appeared("c1")]);
+            let current = cast(&roster);
+            assert_eq!(current.characters.len(), 1);
+            assert_eq!(current.characters[0].name, expected);
+            assert!(current.characters[0].aliases.is_empty());
+        }
+    }
+}
+
+#[test]
+fn first_personal_label_keeps_normal_precedence_for_same_item_names() {
+    for (primary, label, current, aliases) in [
+        (
+            name("Mara", Some("Mara"), None, None, None),
+            name("Mrs Alder", None, Some("Alder"), None, None),
+            "Mara arrived with Mrs Alder.",
+            vec![],
+        ),
+        (
+            name("Ada Finch", Some("Ada"), Some("Finch"), None, None),
+            name("Mrs Alder", None, Some("Alder"), None, None),
+            "Ada Finch arrived with Captain Bell.",
+            vec![stored("Captain Bell", None, Some("Bell"), None, None)],
+        ),
+        (
+            name("Ada Finch", Some("Ada"), Some("Finch"), None, None),
+            name("Mrs Alder", Some("Mrs"), None, None, None),
+            "Ada Finch met Mrs Alder and Captain Bell.",
+            vec![stored("Captain Bell", None, Some("Bell"), None, None)],
+        ),
+    ] {
+        let mut roster = Roster::new();
+        let first = "Mrs Alder carried a lantern.";
+        let shown = name("Mrs Alder", None, None, Some("Mrs"), Some("female"));
+        check(&mut roster, &chapter_text(1, 1, &[first]), &reply(&[character("alder", shown, &[], first)]));
+        let primary_text = primary["text"].as_str().unwrap().to_owned();
+        let bell = name("Captain Bell", None, Some("Bell"), None, None);
+        let outcome = check(
+            &mut roster,
+            &chapter_text(2, 2, &[current]),
+            &reply(&[character("c1", primary, &[label, bell], current)]),
+        );
+        assert_eq!(outcome.events[1].quote, primary_text);
+        let cast = cast(&roster);
+        let card = &cast.characters[0];
+        assert_eq!(card.name.text, primary_text);
+        let mut expected = vec![stored("Mrs Alder", None, None, Some("Mrs"), Some(Sex::Female))];
+        expected.extend(aliases);
+        assert_eq!(card.aliases, expected);
+    }
+}
+
+#[test]
+fn first_personal_label_is_not_added_by_a_duplicate_alias_on_introduction() {
+    let mut roster = Roster::new();
+    let evidence = "Mrs Alder carried a lantern";
+    let first = chapter_text(1, 1, &[evidence]);
+    let unlabelled = name("Mrs Alder", None, None, Some("Mrs"), Some("female"));
+    let labelled = name("Mrs Alder", None, Some("Alder"), None, None);
+    let outcome = check(&mut roster, &first, &reply(&[character("alder", unlabelled, &[labelled], evidence)]));
+
+    assert_eq!(
+        bodies(&outcome.events),
+        [introduced("c1", stored("Mrs Alder", None, None, Some("Mrs"), Some(Sex::Female)))]
+    );
+    assert!(outcome.rejected.is_empty());
+}
+
+#[test]
+fn first_personal_label_waits_for_a_later_reply_when_an_introduction_handle_repeats() {
+    let mut roster = Roster::new();
+    let evidence = "Mrs Alder carried a lantern";
+    let first = chapter_text(1, 1, &[evidence]);
+    let unlabelled = name("Mrs Alder", None, None, Some("Mrs"), Some("female"));
+    let labelled = name("Mrs Alder", None, Some("Alder"), None, None);
+    let outcome = check(
+        &mut roster,
+        &first,
+        &reply(&[character("alder", unlabelled, &[], evidence), character("alder", labelled.clone(), &[], evidence)]),
+    );
+    assert_eq!(
+        bodies(&outcome.events),
+        [introduced("c1", stored("Mrs Alder", None, None, Some("Mrs"), Some(Sex::Female)))]
+    );
+    assert!(outcome.rejected.is_empty());
+
+    let evidence = "Mrs Alder set down the lantern";
+    let second = chapter_text(2, 2, &[evidence]);
+    let outcome = check(&mut roster, &second, &reply(&[character("c1", labelled, &[], evidence)]));
+    assert_eq!(
+        bodies(&outcome.events),
+        [appeared("c1"), named("c1", stored("Mrs Alder", None, Some("Alder"), Some("Mrs"), Some(Sex::Female)))]
+    );
+}
+
+#[test]
+fn first_personal_label_accepts_unspaced_japanese_name_parts() {
+    let mut roster = Roster::new();
+    let first = chapter_text(1, 1, &["山田太郎は灯を持った。"]);
+    check(&mut roster, &first, &reply(&[character("taro", description("山田太郎"), &[], "山田太郎は灯を持った")]));
+    let second = chapter_text(2, 2, &["山田太郎は戸を開けた。"]);
+    let labelled = name("山田太郎", Some("太郎"), Some("山田"), None, None);
+    let outcome = check(&mut roster, &second, &reply(&[character("c1", labelled, &[], "山田太郎は戸を開けた")]));
+    assert_eq!(
+        bodies(&outcome.events),
+        [appeared("c1"), named("c1", stored("山田太郎", Some("太郎"), Some("山田"), None, None))]
+    );
+}
+
+#[test]
+fn first_personal_label_does_not_make_a_title_searchable_as_a_given_name() {
+    let mut roster = Roster::new();
+    let evidence = "Mrs Alder carried a lantern";
+    let unlabelled = name("Mrs Alder", None, None, Some("Mrs"), Some("female"));
+    check(&mut roster, &chapter_text(1, 1, &[evidence]), &reply(&[character("alder", unlabelled, &[], evidence)]));
+    let labelled = name("Mrs Alder", Some("Mrs"), None, None, None);
+    let outcome =
+        check(&mut roster, &chapter_text(2, 2, &[evidence]), &reply(&[character("c1", labelled, &[], evidence)]));
+
+    assert_eq!(characters_named_at(&cast(&roster), "Mrs Bell waited.", 0), TapMatches::None);
+    assert_eq!(outcome.events, [event(2, 2, at(2, 0), evidence, appeared("c1"))]);
+}
+
+#[test]
+fn first_personal_label_cannot_start_inside_a_latin_run() {
+    let mut roster = Roster::new();
+    let text = "Stone山田";
+    let evidence = "The visitor carried a lantern";
+    check(
+        &mut roster,
+        &chapter_text(1, 1, &[text, evidence]),
+        &reply(&[character("visitor", description(text), &[], evidence)]),
+    );
+    let outcome = check(
+        &mut roster,
+        &chapter_text(2, 2, &[text, evidence]),
+        &reply(&[character("c1", name(text, None, Some("Tone山田"), None, None), &[], evidence)]),
+    );
+    assert_eq!(outcome.events, [event(2, 2, at(2, 1), evidence, appeared("c1"))]);
+}
+
+#[test]
+fn first_personal_label_rejects_title_overlap_in_either_personal_part() {
+    for (text, old_title, given, surname, new_title) in [
+        ("Chief Inspector Alder", Some("Chief Inspector"), Some("chief"), Some("Alder"), None),
+        ("Alder Chief Inspector", Some("Chief Inspector"), None, Some("Alder Chief"), None),
+        ("Mrs. Alder", None, None, Some("MRS"), Some("Mrs.")),
+        ("山田太郎先生", Some("先生"), None, Some("太郎先生"), None),
+        ("山田 先生", Some("山田先生"), None, Some("田"), None),
+        ("Dr山田", Some("Dr"), None, Some("Dr山田"), None),
+        ("山田 先生山本", Some("山田先生"), None, Some("先生"), None),
+        ("山本山田 先生方", Some("山田先生"), None, Some("山本山田 先生方"), None),
+    ] {
+        let mut roster = Roster::new();
+        let evidence = "She carried a lantern";
+        let unlabelled = name(text, None, None, old_title, None);
+        check(
+            &mut roster,
+            &chapter_text(1, 1, &[text, evidence]),
+            &reply(&[character("alder", unlabelled, &[], evidence)]),
+        );
+        let outcome = check(
+            &mut roster,
+            &chapter_text(2, 2, &[text, evidence]),
+            &reply(&[character("c1", name(text, given, surname, new_title, None), &[], evidence)]),
+        );
+
+        assert_eq!(outcome.events, [event(2, 2, at(2, 1), evidence, appeared("c1"))], "{text}");
+    }
+}
+
+#[test]
+fn first_personal_label_rejects_partial_overlap_with_an_unspaced_title() {
+    for (text, title, given, surname) in [
+        ("山田太郎先生", "先生", Some("太郎先"), None),
+        ("先生山田太郎", "先生", None, Some("生山田")),
+        ("Dr山田", "Dr", None, Some("r山田")),
+        ("Dr. Col山田", "Dr. Col.", None, Some("Col山田")),
+        ("山本山田 先生", "山田先生", Some("山田"), None),
+        ("Tone山田先生 Stone山田", "山田先生", None, Some("Tone山田")),
+    ] {
+        let mut roster = Roster::new();
+        let evidence = "The visitor carried a lantern";
+        let shown = name(text, None, None, Some(title), None);
+        check(
+            &mut roster,
+            &chapter_text(1, 1, &[text, evidence]),
+            &reply(&[character("visitor", shown, &[], evidence)]),
+        );
+        let outcome = check(
+            &mut roster,
+            &chapter_text(2, 2, &[text, evidence]),
+            &reply(&[character("c1", name(text, given, surname, None, None), &[], evidence)]),
+        );
+        assert_eq!(outcome.events, [event(2, 2, at(2, 1), evidence, appeared("c1"))], "{text}: {given:?}, {surname:?}");
+    }
+}
+
+#[test]
+fn first_personal_label_rejects_titles_with_different_word_boundaries() {
+    for (text, old_title, given, surname, new_title) in [
+        ("LtCol Alder", "Lt. Col.", Some("LtCol"), None, Some("LtCol")),
+        ("Lt. Col. Alder", "LtCol", None, Some("Lt. Col."), Some("Lt. Col.")),
+        ("LtCol Alder", "Lt. Col.", None, Some("LtCol"), None),
+        ("Lt. Col. Alder", "LtCol", Some("Lt. Col."), None, None),
+        ("Alder LtCol", "Lt. Col.", None, Some("Alder LtCol"), None),
+        ("Alder Lt. Col.", "LtCol", None, Some("Alder Lt. Col."), None),
+        ("Alder Lt. Col.", "LtCol", Some("Col"), Some("Alder"), None),
+        ("Lt. Col. Alder", "LtCol", Some("Col"), Some("Alder"), Some("Lt. Col.")),
+        ("Dr. Col山田 Dr", "DrCol", Some("Dr"), None, None),
+        ("山田Dr. Col Col", "DrCol", Some("Col"), None, None),
+        ("山田Dr. Maj. Col山田 Maj", "DrMajCol", Some("Maj"), None, None),
+    ] {
+        let mut roster = Roster::new();
+        let evidence = "She carried a lantern";
+        let unlabelled = name(text, None, None, Some(old_title), None);
+        check(
+            &mut roster,
+            &chapter_text(1, 1, &[text, evidence]),
+            &reply(&[character("alder", unlabelled, &[], evidence)]),
+        );
+        let outcome = check(
+            &mut roster,
+            &chapter_text(2, 2, &[text, evidence]),
+            &reply(&[character("c1", name(text, given, surname, new_title, None), &[], evidence)]),
+        );
+
+        assert_eq!(
+            outcome.events,
+            [event(2, 2, at(2, 1), evidence, appeared("c1"))],
+            "{text}: {old_title:?} vs {new_title:?}: {given:?}, {surname:?}",
+        );
+    }
+}
+
+#[test]
+fn first_personal_label_accepts_parts_distinct_from_the_title() {
+    for (text, title, surname) in [
+        ("Dr Drake", "Dr", "Drake"),
+        ("Drake", "Dr", "Drake"),
+        ("山田太郎先生", "先生", "太郎"),
+        ("山田太郎先生", "先生", "山田"),
+        ("Dr山田", "Dr", "山田"),
+        ("Drake山田", "Dr", "Drake山田"),
+        ("石Tone山田", "石", "Tone山田"),
+        ("Tone山田先生 Tone山田", "山田先生", "Tone山田"),
+        ("さささま", "さま", "ささ"),
+        ("山田山田先生", "山田先生", "山田"),
+        ("山田 先生 田中", "山田先生", "田"),
+        ("山田 先生山本先生", "山田先生", "先生"),
+        ("山田 先生山本", "山田先生", "山本"),
+        ("Dr. Coleridge山田", "Dr. Col.", "Coleridge山田"),
+    ] {
+        let mut roster = Roster::new();
+        let evidence = "She carried a lantern";
+        let unlabelled = name(text, None, None, Some(title), None);
+        check(
+            &mut roster,
+            &chapter_text(1, 1, &[text, evidence]),
+            &reply(&[character("visitor", unlabelled, &[], evidence)]),
+        );
+        let outcome = check(
+            &mut roster,
+            &chapter_text(2, 2, &[text, evidence]),
+            &reply(&[character("c1", name(text, None, Some(surname), None, None), &[], evidence)]),
+        );
+
+        assert_eq!(
+            bodies(&outcome.events),
+            [appeared("c1"), named("c1", stored(text, None, Some(surname), Some(title), None))],
+            "{text}: {surname}"
+        );
+    }
+}
+
+#[test]
+fn first_personal_label_requires_current_evidence_and_the_exact_unlabelled_display() {
+    let alder = name("Mrs Alder", None, None, Some("Mrs"), Some("female"));
+    let labelled = name("Mrs Alder", None, Some("Alder"), None, None);
+    let cases = [
+        ("absent", alder.clone(), vec![], labelled.clone(), "The rain fell."),
+        (
+            "partial word",
+            description("Mrs Stone"),
+            vec![],
+            name("Mrs Stone", None, Some("Tone"), None, None),
+            "Mrs Stone stopped.",
+        ),
+        (
+            "changed case",
+            alder.clone(),
+            vec![],
+            name("Mrs alder", None, Some("alder"), None, None),
+            "Mrs alder stopped.",
+        ),
+        (
+            "conflicting title",
+            alder.clone(),
+            vec![],
+            name("Mrs Alder", None, Some("Alder"), Some("Alder"), None),
+            "Mrs Alder stopped.",
+        ),
+        (
+            "conflicting title sex",
+            alder.clone(),
+            vec![],
+            name("Mrs Alder", None, Some("Alder"), Some("Mrs"), Some("male")),
+            "Mrs Alder stopped.",
+        ),
+        (
+            "already labelled",
+            name("Mrs Alder", Some("Mrs"), None, None, None),
+            vec![],
+            name("Mrs Alder", Some("Mrs"), Some("Alder"), None, None),
+            "Mrs Alder stopped.",
+        ),
+        ("alias only", description("the visitor"), vec![alder], labelled, "Mrs Alder stopped."),
+    ];
+    for (case, shown, aliases, returning, current) in cases {
+        let mut roster = Roster::new();
+        let evidence = "She carried a lantern";
+        let first = chapter_text(1, 1, &["Mrs Alder met the visitor.", "Mrs Stone watched.", evidence]);
+        check(&mut roster, &first, &reply(&[character("woman", shown, &aliases, evidence)]));
+        let before = cast(&roster);
+        assert_eq!(before.characters.len(), 1, "{case}");
+        assert_eq!(before.characters[0].aliases.len(), aliases.len(), "{case}");
+        let second = chapter_text(2, 2, &[current, evidence]);
+        let outcome = check(&mut roster, &second, &reply(&[character("c1", returning, &[], evidence)]));
+
+        assert_eq!(bodies(&outcome.events), [appeared("c1")], "{case}");
+        assert_eq!(outcome.events[0].at, at(2, 1), "{case}");
+        assert_eq!(outcome.events[0].quote, evidence, "{case}");
+        let after = cast(&roster);
+        assert_eq!(after.characters[0].name, before.characters[0].name, "{case}");
+        assert_eq!(after.characters[0].aliases, before.characters[0].aliases, "{case}");
+    }
+}
+
+#[test]
+fn first_personal_label_cannot_claim_someone_elses_full_name() {
+    let mut roster = Roster::new();
+    let evidence = "Ivy Alder carried a lantern";
+    let first = chapter_text(1, 1, &[evidence]);
+    let full = name("Ivy Alder", Some("Ivy"), Some("Alder"), None, None);
+    check(
+        &mut roster,
+        &first,
+        &reply(&[
+            character("first", description("Ivy Alder"), &[], evidence),
+            character("second", full.clone(), &[], evidence),
+        ]),
+    );
+    assert_eq!(roster.entities(), [character_entity("c1"), character_entity("c2")]);
+    let second = chapter_text(2, 2, &[evidence]);
+    let outcome = check(&mut roster, &second, &reply(&[character("c1", full.clone(), &[], evidence)]));
+
+    assert_eq!(bodies(&outcome.events), [appeared("c1")]);
+    assert_eq!(outcome.rejected, [rejected("name_held_by_other", full)]);
+}
+
+#[test]
+fn first_personal_label_wins_a_later_merge_against_an_older_description() {
+    let mut roster = Roster::new();
+    let evidence = "The visitor greeted Mrs Alder";
+    check(
+        &mut roster,
+        &chapter_text(1, 1, &[evidence]),
+        &reply(&[
+            character("visitor", description("The visitor"), &[], evidence),
+            character("alder", description("Mrs Alder"), &[], evidence),
+        ]),
+    );
+    check(
+        &mut roster,
+        &chapter_text(2, 2, &["Mrs Alder carried a lantern."]),
+        &reply(&[character(
+            "c2",
+            name("Mrs Alder", None, Some("Alder"), None, None),
+            &[],
+            "Mrs Alder carried a lantern",
+        )]),
+    );
+    let evidence = "Mrs Alder was the visitor from the cottage";
+    let outcome =
+        check(&mut roster, &chapter_text(3, 3, &[evidence]), &reply_with(&[], &[], &[same_as("c1", "c2", evidence)]));
+
+    assert_eq!(bodies(&outcome.events), [same("c2", "c1")]);
+    let current = cast(&roster);
+    assert_eq!(current.characters.len(), 1);
+    assert_eq!(current.characters[0].key.id, "c2");
+    assert_eq!(current.characters[0].name.surname.as_deref(), Some("Alder"));
 }
 
 #[test]

@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 
 use crate::log::{BookLog, Event, EventBody, Name, RelationKind};
+use crate::words::{reduce, reduced_words, title_overlaps_label};
 
 /// A character across books: an entity's id means nothing outside its book, so the book goes with it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -48,6 +49,9 @@ pub struct Character {
     /// Every other name it has carried, each text once, in the order the text first gave them, to it or to a
     /// character merged into it. A text given with different labels is here as the first event to give it
     /// any label (a given name, a surname, a title or a title's sex) gave it, and unlabelled where none did.
+    /// If that first label has neither a given name nor a surname, the earliest `Named` that gave the same
+    /// text its first personal label while it was the original entity's display takes precedence. Eligibility
+    /// is based on the entity's own events in its book, independent of merges.
     pub aliases: Vec<Name>,
     pub first: ChapterRef,
     pub last: ChapterRef,
@@ -129,8 +133,8 @@ impl Member {
         self.take(Carried::new(name, at));
     }
 
-    /// Takes a name given to the character or brought by one merged into it. Of each text it keeps the
-    /// earliest event to give it and the earliest to label it, whatever order they arrive in.
+    /// Takes a name given to the character or brought by one merged into it. Keep the earliest origins in
+    /// each category so the time a merge is applied cannot reorder the names or their labels.
     fn take(&mut self, carried: Carried) {
         let Some(held) = self.names.iter_mut().find(|held| held.name.text == carried.name.text) else {
             self.names.push(carried);
@@ -143,20 +147,29 @@ impl Member {
             held.name = carried.name;
             held.labelled = Some(at);
         }
+        if let Some(upgrade) = carried.upgrade
+            && held.upgrade.as_ref().is_none_or(|held| upgrade.0 < held.0)
+        {
+            held.upgrade = Some(upgrade);
+        }
     }
 
     /// Takes the name of one of the character's own `Introduced` or `Named` events. Such a name, and the one
     /// a character merged into this one was shown under, are the only names that can become the one it is
     /// shown under.
-    fn own(&mut self, name: &Name, at: Origin) {
+    fn own(&mut self, name: &Name, at: Origin, upgrade: bool) {
+        let mut carried = Carried::new(name, at);
+        if upgrade {
+            carried.upgrade = Some(Box::new((at, name.clone())));
+        }
         if name.rank() > self.name.rank() {
             self.name.clone_from(name);
         }
-        self.carry(name, at);
+        self.take(carried);
     }
 }
 
-/// A name's text as a character carries it. Both of its events are the earliest by the order of the events,
+/// A name's text as a character carries it. Its events are the earliest by the order of the events,
 /// not by when the name reached the character: otherwise where a merge is applied would change the order of
 /// the aliases and the labels they show.
 #[derive(Debug)]
@@ -167,13 +180,41 @@ struct Carried {
     name: Name,
     /// The first event to give the text with any label.
     labelled: Option<Origin>,
+    /// The first qualifying display upgrade for this text. Keep it separately from the ordinary first label:
+    /// a merge can bring an earlier title-only record or make a fuller name take over before the event arrives.
+    upgrade: Option<Box<(Origin, Name)>>,
 }
 
 impl Carried {
     fn new(name: &Name, at: Origin) -> Self {
         let labelled =
             name.given.is_some() || name.surname.is_some() || name.title.is_some() || name.title_sex.is_some();
-        Self { first: at, name: name.clone(), labelled: labelled.then_some(at) }
+        Self { first: at, name: name.clone(), labelled: labelled.then_some(at), upgrade: None }
+    }
+
+    fn into_name(self) -> Name {
+        match self.upgrade {
+            Some(upgrade) if self.name.rank() == 0 => {
+                let (_, mut name) = *upgrade;
+                if name.title_sex.zip(self.name.title_sex).is_none_or(|(new, old)| new == old)
+                    && self.name.title.as_ref().is_none_or(|title| {
+                        if name.title.as_ref().is_some_and(|new| reduce(new) != reduce(title)) {
+                            return false;
+                        }
+                        let words: Vec<_> = reduced_words(&name.text).collect();
+                        ![name.given.as_deref(), name.surname.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|part| title_overlaps_label(&words, title, &reduced_words(part).collect::<Vec<_>>()))
+                    })
+                {
+                    name.title = name.title.or(self.name.title);
+                    name.title_sex = name.title_sex.or(self.name.title_sex);
+                }
+                name
+            }
+            _ => self.name,
+        }
     }
 }
 
@@ -242,6 +283,9 @@ pub struct Folder {
     relations: BTreeMap<(EntityKey, EntityKey), Pair>,
     /// Each character merged away, and the one it was merged into, which may itself have been merged since.
     merged_into: BTreeMap<EntityKey, EntityKey>,
+    /// The unlabelled displays in the current book, keyed by original id. A merge cannot change what that
+    /// entity showed on its own, and once a personal name outranks its display it cannot qualify again.
+    unlabelled_displays: BTreeMap<String, String>,
 }
 
 impl Folder {
@@ -256,6 +300,7 @@ impl Folder {
     /// compare as one book's, and `first`, `last` and the order of the cast come out wrong.
     pub fn start_book(&mut self, book: &str) {
         self.books.push(book.to_owned());
+        self.unlabelled_displays.clear();
     }
 
     /// Takes in one event of the book last started. An entity that has not been introduced is passed over,
@@ -274,10 +319,16 @@ impl Folder {
         let at = Origin { place: Place { book, chapter: event.chapter }, seq: event.seq };
         match &event.body {
             EventBody::Introduced { entity, name } => {
+                if name.rank() != 0 {
+                    self.unlabelled_displays.remove(entity);
+                }
                 let key = self.key(book, entity);
                 match self.seen(&key, at.place) {
-                    Some(member) => member.own(name, at),
+                    Some(member) => member.own(name, at, false),
                     None => {
+                        if name.rank() == 0 {
+                            self.unlabelled_displays.insert(entity.clone(), name.text.clone());
+                        }
                         let member = Member {
                             name: name.clone(),
                             names: vec![Carried::new(name, at)],
@@ -290,8 +341,10 @@ impl Folder {
                 }
             }
             EventBody::Named { entity, name } => {
+                let upgrade =
+                    name.rank() != 0 && self.unlabelled_displays.remove(entity).is_some_and(|shown| shown == name.text);
                 if let Some(member) = self.seen(&self.key(book, entity), at.place) {
-                    member.own(name, at);
+                    member.own(name, at, upgrade);
                 }
             }
             EventBody::Alias { entity, name } => {
@@ -414,7 +467,7 @@ impl Folder {
             let Member { name, mut names, introduced, last, merged } = member;
             names.sort_by_key(|carried| carried.first);
             let aliases =
-                names.into_iter().map(|carried| carried.name).filter(|carried| carried.text != name.text).collect();
+                names.into_iter().filter(|carried| carried.name.text != name.text).map(Carried::into_name).collect();
             Character { key, name, aliases, first: chapter(introduced.place), last: chapter(last), merged }
         });
         let characters = characters.collect();

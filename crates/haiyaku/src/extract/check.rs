@@ -9,7 +9,7 @@ use super::roster::Roster;
 use super::text::{QuoteError, locate_name, locate_quote};
 use crate::book::ChapterText;
 use crate::log::{Event, EventBody, Name, Position, RelationKind, Sex, fact};
-use crate::words::reduce;
+use crate::words::{any_label_placement, reduce, reduced_words, title_overlaps_label};
 
 /// The JSON schema of a reply, every field required, no extra properties.
 pub fn schema() -> Value {
@@ -99,8 +99,10 @@ pub struct Rejected {
 /// ([`Name::rank`]) the name the character is shown under, whether it is the item's `name` or an alias, and an
 /// `Alias` otherwise: the fold shows a name by the same comparison, so an alias of equal rank never keeps a
 /// description shown. The names are weighed in the item's order, each against the name shown once the ones
-/// before it are given. A full name another character carries is turned down for this one, so no two characters
-/// carry one full name.
+/// before it are given. A returning character's exact displayed text can also become `Named` when it gains
+/// its first given name or surname. The text must ground the new parts, which cannot reuse the title, and
+/// any existing title and title sex must be compatible and are kept. A full name another character carries
+/// is turned down for this one, so no two characters carry one full name.
 ///
 /// An introduction or an appearance is placed by the item's evidence; when the chapter does not hold it, by
 /// the first of the item's names the chapter does hold, so a sound character does not fall over a quote the
@@ -187,6 +189,8 @@ struct Checker<'a> {
     handles: BTreeMap<String, String>,
     /// The characters introduced or appeared in this chapter.
     here: BTreeSet<String>,
+    /// The characters first introduced in this reply, even if a later item resolves to them.
+    introduced: BTreeSet<String>,
     /// The two characters of each relation item of this reply whose refs are both known and whose kind is one of
     /// [`RelationKind::ALL`], as they stood when the item was met, whether or not its evidence was found.
     paired: Vec<(String, String)>,
@@ -215,6 +219,7 @@ impl<'a> Checker<'a> {
             chapter,
             handles: BTreeMap::new(),
             here: BTreeSet::new(),
+            introduced: BTreeSet::new(),
             paired: Vec::new(),
             kept: 0,
             rejected: Vec::new(),
@@ -288,7 +293,10 @@ impl<'a> Checker<'a> {
             let fallback = first.as_ref().map(|(index, at)| (&names[*index], at));
             let (quote, at) = self.quote(parsed.evidence, fallback).map_err(quote_rejection)?;
             let body = match chosen.filter(|_| introduces) {
-                Some(chosen) => EventBody::Introduced { entity: id.clone(), name: names[chosen].clone() },
+                Some(chosen) => {
+                    self.introduced.insert(id.clone());
+                    EventBody::Introduced { entity: id.clone(), name: names[chosen].clone() }
+                }
                 None => EventBody::Appeared { entity: id.clone() },
             };
             self.roster.push(self.chapter.number, at, quote, body);
@@ -299,29 +307,58 @@ impl<'a> Checker<'a> {
             self.handles.insert(parsed.reference.to_owned(), id.clone());
         }
 
-        for (name, (_, written)) in names.iter().zip(&parsed.names) {
+        let returning = !self.introduced.contains(&id);
+        for (index, (name, (_, written))) in names.iter().zip(&parsed.names).enumerate() {
+            let mut name = name.clone();
+            let shown = self.roster.shown_name(&id).filter(|_| returning);
             // The name an introduction gave is carried by now. The name that matched a known character may not
             // be, since only its given name and surname are compared: "Hal Timothy Brook" matches "Hal Brook",
             // and is given to the character as any other name it lacks.
-            if self.roster.carries(&id, &name.text) {
+            if self.roster.carries(&id, &name.text)
+                && !shown.is_some_and(|shown| first_personal_label(shown, &mut name))
+            {
                 continue;
             }
             let Some(at) = locate_name(self.chapter, &name.text) else {
                 self.reject("alias_not_in_text", written);
                 continue;
             };
-            if self.roster.held_by_other(&id, name) {
+            if self.roster.held_by_other(&id, &name) {
                 self.reject("name_held_by_other", written);
                 continue;
+            }
+            // Before a fuller name can replace the unlabelled display, record an eligible upgrade
+            // for that display. Leave other names in reply order, including names of equal rank.
+            if let Some(shown) = shown.filter(|shown| shown.rank() == 0 && shown.text != name.text)
+                && name.rank() > 1
+                && let Some((upgrade, at)) = names[index + 1..].iter().find_map(|candidate| {
+                    let mut candidate = candidate.clone();
+                    if candidate.rank() >= name.rank()
+                        || !first_personal_label(shown, &mut candidate)
+                        || self.roster.held_by_other(&id, &candidate)
+                    {
+                        return None;
+                    }
+                    let at = locate_name(self.chapter, &candidate.text)?;
+                    Some((candidate, at))
+                })
+            {
+                let quote = upgrade.text.clone();
+                self.roster.push(
+                    self.chapter.number,
+                    at,
+                    quote,
+                    EventBody::Named { entity: id.clone(), name: upgrade },
+                );
             }
             // A name that outranks the one shown is the fuller name the text gives, wherever among the item's
             // names the model put it (O13). Pushing it raises the name shown, so a later name of the item is
             // weighed against it.
             let (entity, quote) = (id.clone(), name.text.clone());
             let body = if name.rank() > self.roster.shown_rank(&id) {
-                EventBody::Named { entity, name: name.clone() }
+                EventBody::Named { entity, name }
             } else {
-                EventBody::Alias { entity, name: name.clone() }
+                EventBody::Alias { entity, name }
             };
             self.roster.push(self.chapter.number, at, quote, body);
             gave = true;
@@ -491,6 +528,32 @@ impl<'a> Checker<'a> {
     fn note(&mut self, note: &'static str) {
         self.pending.push(note);
     }
+}
+
+/// Allow the exact display text to gain its first personal label without losing its existing title fields.
+fn first_personal_label(shown: &Name, name: &mut Name) -> bool {
+    if shown.text != name.text || shown.rank() != 0 || name.rank() == 0 {
+        return false;
+    }
+    if shown.title.as_ref().zip(name.title.as_ref()).is_some_and(|(old, new)| reduce(old) != reduce(new))
+        || shown.title_sex.zip(name.title_sex).is_some_and(|(old, new)| old != new)
+    {
+        return false;
+    }
+    let words: Vec<_> = reduced_words(&name.text).collect();
+    for part in [name.given.as_deref(), name.surname.as_deref()].into_iter().flatten() {
+        let part: Vec<_> = reduced_words(part).collect();
+        if !any_label_placement(&words, &part, |_, _| true)
+            || shown.title.iter().chain(&name.title).any(|title| title_overlaps_label(&words, title, &part))
+        {
+            return false;
+        }
+    }
+    if shown.title.is_some() {
+        name.title.clone_from(&shown.title);
+    }
+    name.title_sex = shown.title_sex.or(name.title_sex);
+    true
 }
 
 /// The reason a quote that is not placed gives for turning its item down.

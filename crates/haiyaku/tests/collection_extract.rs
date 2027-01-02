@@ -19,7 +19,9 @@ use haiyaku::store::{
     Order, Series, export_collection, export_series, import_collection, import_series, migrate, put_series, read_book,
     read_events, read_layout, story_key, write_story,
 };
-use haiyaku::{Scope, Tap, cast_at_block, characters_named, fold_series, story_at};
+use haiyaku::{
+    NamePart, Scope, Tap, TapMatches, cast_at_block, characters_named, characters_named_at, fold_series, story_at,
+};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -358,6 +360,86 @@ fn description_context_ignores_completion() -> haiyaku::Result<()> {
             prior = Some(evidence);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn first_personal_label_survives_a_fuller_name_in_the_same_or_a_later_group() -> haiyaku::Result<()> {
+    for same_group in [false, true] {
+        check_first_personal_label_group(same_group)?;
+    }
+    Ok(())
+}
+
+fn check_first_personal_label_group(same_group: bool) -> haiyaku::Result<()> {
+    const FIRST: &str = "Mrs Alder carried a lantern.";
+    const SECOND: &str = "Mrs Alder stopped at the cottage.";
+    const THIRD: &str = "She gave her name as Ada Finch.";
+    let second = if same_group { format!("{SECOND} {THIRD}") } else { SECOND.to_owned() };
+    let dir = TempDir::new()?;
+    let entries = r##"<li><a href="../plays.xhtml#lantern">The lantern</a></li>"##;
+    let filler = "<p>The wind blows.</p>";
+    let body = format!(
+        r#"<h2 id="lantern">The lantern</h2><p>{FIRST}</p>{}<p>{second}</p>{}<p>{THIRD}</p>{}<p>Alder waited.</p>"#,
+        filler.repeat(8),
+        filler.repeat(9),
+        filler.repeat(9),
+    );
+    let editor = Editor::open(&outlined_book(dir.path(), "alder.epub", entries, &body))?;
+    let mut draft = editor.propose();
+    draft.apply(Edit::Accept { id: draft.stories[0].id.clone() })?;
+    let selection = editor.select(&draft, Choice::All)?;
+    let file = &editor.book().sha256;
+    let unlabelled = common::epub::name("Mrs Alder", None, None, Some("Mrs"), Some("female"));
+    let labelled = common::epub::name("Mrs Alder", None, Some("Alder"), None, None);
+    let group_one = json!({"characters": [
+        {"ref": "new1", "name": unlabelled, "aliases": [], "evidence": FIRST}
+    ]});
+    let fuller = common::epub::name("Ada Finch", Some("Ada"), Some("Finch"), None, None);
+    let group_two = if same_group {
+        json!({"characters": [
+            {"ref": "c1", "name": fuller, "aliases": [labelled, labelled], "evidence": SECOND}
+        ]})
+    } else {
+        json!({"characters": [
+            {"ref": "c1", "name": labelled, "aliases": [], "evidence": SECOND}
+        ]})
+    };
+    let group_three = json!({"characters": [
+        {"ref": "c1", "name": fuller, "aliases": [], "evidence": THIRD}
+    ]});
+    let replies = [json!({}), json!({}), group_one, json!({}), group_two, json!({}), group_three, json!({})];
+    let mut db = common::db();
+    let options = BatchOptions { cache: Some(dir.path()), extracted_at: AT, replace: false };
+    let backend = RecordingReplay::new(&replies, || {});
+    extract_selection(&mut db, &selection, &backend, &options, &mut |_| {})?;
+    assert_eq!(backend.calls.into_inner().unwrap().len(), 8);
+
+    let before = cast_at_block(&db, &tap(file, 19), &Scope::Book)?.unwrap();
+    assert_eq!(before.characters.len(), 1);
+    assert_eq!(before.characters[0].name.text, "Mrs Alder");
+    assert_eq!(characters_named_at(&before, "Alder waited.", 0), TapMatches::None);
+
+    let second_display = if same_group { "Ada Finch" } else { "Mrs Alder" };
+    for (block, display) in [(20, second_display), (30, "Ada Finch")] {
+        let after = cast_at_block(&db, &tap(file, block), &Scope::Book)?.unwrap();
+        assert_eq!(after.characters.len(), 1);
+        assert_eq!(after.characters[0].name.text, display);
+        assert_eq!(after.characters[0].aliases.len(), usize::from(display == "Ada Finch"));
+        let TapMatches::Possible(matches) = characters_named_at(&after, "Alder waited.", 0) else {
+            panic!("Alder should be a possible surname match at block {block}");
+        };
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].mention.part, NamePart::Surname);
+        assert_eq!(matches[0].mention.character.key, before.characters[0].key);
+    }
+
+    let cached = RecordingReplay::new(&[], || {});
+    extract_selection(&mut db, &selection, &cached, &BatchOptions { replace: true, ..options }, &mut |_| {})?;
+    assert!(cached.calls.into_inner().unwrap().is_empty());
+    let replaced = cast_at_block(&db, &tap(file, 19), &Scope::Book)?.unwrap();
+    assert_eq!(replaced, before);
+    assert_eq!(characters_named_at(&replaced, "Alder waited.", 0), TapMatches::None);
     Ok(())
 }
 

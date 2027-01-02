@@ -280,6 +280,13 @@ match from either word. `TapMatches::Direct` gives one match;
 no preferred answer. A bare surname gives possibilities even with only
 one known bearer. The match range is `start..start + mention.len` in
 bytes. Names with neither a given name nor a surname label are ignored.
+When a card learns its first given name or surname on its exact display
+text, that label can still be matched after a fuller name takes over, even
+when the same reply supplies both.
+Merges preserve the first labelled alias unless the original card learned
+its first personal label on that same display text and the earlier alias
+had only title information. A qualifying upgrade keeps compatible earlier
+title information.
 The function uses only the supplied cast, so use the reader's cutoff.
 These matches cannot identify every mention in prose.
 

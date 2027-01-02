@@ -261,9 +261,15 @@ impl Roster {
         if standing(b) < standing(a) { (b, a) } else { (a, b) }
     }
 
+    /// The name `id`'s surviving character is shown under now.
+    pub(crate) fn shown_name(&self, id: &str) -> Option<&Name> {
+        let root = self.root(self.index(id)?);
+        Some(&self.characters[root].shown)
+    }
+
     /// The rank of the name `id`'s character is shown under now.
     pub(crate) fn shown_rank(&self, id: &str) -> u8 {
-        self.index(id).map_or(0, |index| self.characters[self.root(index)].shown.rank())
+        self.shown_name(id).map_or(0, Name::rank)
     }
 
     /// The name `id`'s character is shown under now, and every other name it carries, each once: its own and
